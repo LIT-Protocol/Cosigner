@@ -1,0 +1,27 @@
+{
+  "name": "cosigner",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:contracts": "cd contracts && forge build && cd .. && tsx scripts/embed-contracts.ts",
+    "build:action": "tsx scripts/build-action.ts",
+    "build": "npm run build:action && tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "test:contracts": "cd contracts && forge test",
+    "dev": "tsx --env-file=.env src/server/index.ts",
+    "start": "tsx src/server/index.ts",
+    "check": "tsx --env-file=.env scripts/check.ts"
+  },
+  "dependencies": {
+    "pg": "^8.23.1",
+    "viem": "^2.58.6"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.7",
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

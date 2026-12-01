@@ -1,0 +1,382 @@
+import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, keccak256, pad, toHex } from 'viem';
+import { chain } from '../chains.js';
+import { SIM_HELPER_CODE } from '../generated/contracts.js';
+import { decodeEffects } from '../policy/decode.js';
+import type { Address, Effect, Facts, Hex, Policy, SafeTx } from '../policy/types.js';
+import { safeTxHash } from '../safe/hash.js';
+import { commonBlock, quorumBatch, type Provider, type RpcCall } from './rpc.js';
+
+const lc = (a: string) => a.toLowerCase();
+
+/** Scratch address the simulation helper is injected at. Nothing lives there on any chain. */
+const SIM_ADDRESS = '0x00000000000000000000000000000000c0516ee5' as Address;
+/** keccak256("guard_manager.guard.address"), where a Safe keeps its guard. */
+export const GUARD_SLOT = '0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8';
+const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const EXECUTION_SUCCESS_TOPIC = '0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e';
+const EXECUTION_FAILURE_TOPIC = '0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23';
+/** Most receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
+const MAX_RECEIPTS = 40;
+/** A price older than this is treated as missing. Chainlink stablecoin feeds beat once a day. */
+const MAX_PRICE_AGE = 26 * 3600;
+
+const SAFE_ABI = [
+  { type: 'function', name: 'nonce', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
+  {
+    type: 'function',
+    name: 'execTransaction',
+    stateMutability: 'payable',
+    inputs: [
+      { name: 'to', type: 'address' },
+      { name: 'value', type: 'uint256' },
+      { name: 'data', type: 'bytes' },
+      { name: 'operation', type: 'uint8' },
+      { name: 'safeTxGas', type: 'uint256' },
+      { name: 'baseGas', type: 'uint256' },
+      { name: 'gasPrice', type: 'uint256' },
+      { name: 'gasToken', type: 'address' },
+      { name: 'refundReceiver', type: 'address' },
+      { name: 'signatures', type: 'bytes' },
+    ],
+    outputs: [{ type: 'bool' }],
+  },
+] as const;
+
+const SIM_ABI = [
+  {
+    type: 'function',
+    name: 'run',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'safe', type: 'address' },
+      { name: 'execData', type: 'bytes' },
+      { name: 'tokens', type: 'address[]' },
+    ],
+    outputs: [{ type: 'bool' }, { type: 'bytes' }, { type: 'int256[]' }],
+  },
+] as const;
+
+const GUARD_CONFIG_SELECTOR = '0x0e68ec95'; // config(address)
+const NONCE_SELECTOR = '0xaffed0e0';
+const LATEST_ROUND_SELECTOR = '0xfeaf968c';
+const DECIMALS_SELECTOR = '0x313ce567';
+
+export interface GuardState {
+  /** The guard address in the Safe's guard slot. */
+  installed: Address;
+  cosigner: Address;
+  exitDelay: number;
+  disableAt: number;
+  policyHash: Hex;
+}
+
+export interface CollectInput {
+  chainId: number;
+  safe: Address;
+  /** The CosignerGuard on this chain, if one is deployed. */
+  guard: Address | null;
+  policy: Policy;
+  tx: SafeTx;
+  effects: Effect[];
+  /**
+   * Transactions this Safe executed inside the outflow window, with the on-chain transaction that
+   * executed each. Untrusted: the Safe's nonce says how many there must be, and each one is
+   * checked against its receipt.
+   */
+  history: ExecutedTx[];
+  /** Evidence that the Safe has paid an address before. Untrusted: checked against receipts. */
+  priorPayments: PriorPayment[];
+  providers: Provider[];
+  minProviders?: number;
+  fetchFn: (url: string, init: any) => Promise<any>;
+}
+
+export interface ExecutedTx {
+  tx: SafeTx;
+  executionTxHash: Hex;
+}
+
+export interface PriorPayment {
+  recipient: Address;
+  txHash: Hex;
+  /** Needed only for native payments: the Safe transaction that `txHash` executed. */
+  tx?: SafeTx;
+}
+
+export interface Collected {
+  blockNumber: bigint;
+  guard: GuardState;
+  /** Facts for evaluate(). firstSeenAt and confirmations are filled in by the caller. */
+  facts: Omit<Facts, 'firstSeenAt' | 'confirmations'>;
+  /** Things that could not be established. Each one makes the co-signer refuse. */
+  problems: string[];
+}
+
+/**
+ * Reads everything the rules need from the chain, at one block, from every provider, and returns
+ * it only where they agree. Two HTTP requests per provider.
+ */
+export async function collectFacts(input: CollectInput): Promise<Collected> {
+  const { chainId, policy, tx, effects, providers, fetchFn } = input;
+  const safe = lc(input.safe) as Address;
+  const c = chain(chainId);
+  const min = input.minProviders ?? 2;
+  const problems: string[] = [];
+
+  const blockNumber = await commonBlock(fetchFn, providers, min);
+  const at = toHex(blockNumber);
+  const calls: RpcCall[] = [];
+  const add = (call: RpcCall) => calls.push(call) - 1;
+  const ethCall = (to: Address, data: Hex, overrides?: unknown): RpcCall => ({
+    method: 'eth_call',
+    params: overrides ? [{ to, data }, at, overrides] : [{ to, data }, at],
+  });
+
+  const iBlock = add({
+    method: 'eth_getBlockByNumber',
+    params: [at, false],
+    normalize: (b) => ({ hash: b?.hash, timestamp: b?.timestamp }),
+  });
+  const iNonce = add(ethCall(safe, NONCE_SELECTOR));
+  const iGuardSlot = add({ method: 'eth_getStorageAt', params: [safe, GUARD_SLOT, at] });
+  const iGuardCfg = input.guard
+    ? add(ethCall(lc(input.guard) as Address, (GUARD_CONFIG_SELECTOR + pad(safe).slice(2)) as Hex))
+    : -1;
+
+  // Prices.
+  const priced: { key: string; feed: Address; iRound: number; iDecimals: number }[] = [];
+  const prices: Record<string, number> = {};
+  const wantPrice = (key: string, p: Policy['native']['price']) => {
+    if (p.kind === 'fixed') prices[key] = p.usd;
+    else {
+      priced.push({
+        key,
+        feed: p.feed,
+        iRound: add(ethCall(lc(p.feed) as Address, LATEST_ROUND_SELECTOR)),
+        iDecimals: add(ethCall(lc(p.feed) as Address, DECIMALS_SELECTOR)),
+      });
+    }
+  };
+  wantPrice('native', policy.native.price);
+  for (const t of policy.tokens) wantPrice(lc(t.address), t.price);
+
+  // Simulation: run the real execTransaction with the helper standing in for the owners.
+  const tokenAddrs = policy.tokens.map((t) => lc(t.address) as Address);
+  const execData = encodeFunctionData({
+    abi: SAFE_ABI,
+    functionName: 'execTransaction',
+    args: [
+      tx.to,
+      tx.value,
+      tx.data,
+      tx.operation,
+      tx.safeTxGas,
+      tx.baseGas,
+      tx.gasPrice,
+      tx.gasToken,
+      tx.refundReceiver,
+      // A "pre-approved hash" signature from the helper: r = owner, s = 0, v = 1.
+      `${pad(SIM_ADDRESS)}${'00'.repeat(32)}01` as Hex,
+    ],
+  });
+  const one = pad('0x1');
+  const iSim = add(
+    ethCall(SIM_ADDRESS, encodeFunctionData({ abi: SIM_ABI, functionName: 'run', args: [safe, execData, tokenAddrs] }), {
+      [SIM_ADDRESS]: { code: `0x${SIM_HELPER_CODE.replace(/^0x/, '')}` },
+      [safe]: {
+        stateDiff: {
+          [pad('0x4')]: one, // threshold = 1
+          [keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [SIM_ADDRESS, 2n]))]: one, // owner
+          [GUARD_SLOT]: pad('0x0'), // no guard during simulation
+        },
+      },
+    }),
+  );
+
+  // Outflow window. The Safe's nonce at the start of the window says exactly how many
+  // transactions it has executed since, so the supplied history cannot leave one out.
+  const windowHours = policy.rules.outflowLimit?.windowHours ?? 24;
+  const windowBlocks = BigInt(Math.ceil((windowHours * 3600) / c.blockTime));
+  const startBlock = blockNumber > windowBlocks ? blockNumber - windowBlocks : 0n;
+  const iNonceThen = add({
+    method: 'eth_call',
+    params: [{ to: safe, data: NONCE_SELECTOR }, toHex(startBlock)],
+  });
+
+  const safeTopic = pad(lc(safe) as Hex);
+  const receiptIndex = new Map<string, number>();
+  const wantReceipt = (hash: Hex) => {
+    const k = lc(hash);
+    if (receiptIndex.has(k) || receiptIndex.size >= MAX_RECEIPTS) return;
+    receiptIndex.set(
+      k,
+      add({
+        method: 'eth_getTransactionReceipt',
+        params: [hash],
+        normalize: (rc) =>
+          rc && {
+            status: rc.status,
+            blockNumber: rc.blockNumber,
+            logs: (rc.logs ?? []).map((l: any) => ({ address: lc(l.address), topics: l.topics, data: l.data })),
+          },
+      }),
+    );
+  };
+  for (const h of input.history) wantReceipt(h.executionTxHash);
+
+  // Has the Safe paid these addresses before?
+  const allow = new Set(policy.allowlist.map((a) => lc(a.address)));
+  const candidates = new Set<string>();
+  for (const e of effects) {
+    const who =
+      e.kind === 'nativeTransfer' || e.kind === 'erc20Transfer'
+        ? e.to
+        : e.kind === 'erc20Approve'
+          ? e.spender
+          : e.kind === 'call'
+            ? e.to
+            : null;
+    if (who && !allow.has(lc(who))) candidates.add(lc(who));
+  }
+  const priorPayments = input.priorPayments.filter((p) => candidates.has(lc(p.recipient)));
+  for (const p of priorPayments) wantReceipt(p.txHash);
+
+  const r = await quorumBatch(fetchFn, providers, calls, min);
+
+  // ---- interpret
+  const now = Number(BigInt((r[iBlock] as any).timestamp));
+  const nonce = BigInt(r[iNonce] as string);
+
+  const guard: GuardState = {
+    installed: `0x${(r[iGuardSlot] as string).slice(26)}` as Address,
+    cosigner: '0x0000000000000000000000000000000000000000',
+    exitDelay: 0,
+    disableAt: 0,
+    policyHash: pad('0x0'),
+  };
+  if (iGuardCfg >= 0 && (r[iGuardCfg] as string).length >= 2 + 64 * 4) {
+    const [cfg] = decodeAbiParameters(
+      [
+        {
+          type: 'tuple',
+          components: [
+            { name: 'cosigner', type: 'address' },
+            { name: 'exitDelay', type: 'uint32' },
+            { name: 'disableAt', type: 'uint64' },
+            { name: 'policyHash', type: 'bytes32' },
+          ],
+        },
+      ],
+      r[iGuardCfg] as Hex,
+    );
+    guard.cosigner = lc(cfg.cosigner) as Address;
+    guard.exitDelay = cfg.exitDelay;
+    guard.disableAt = Number(cfg.disableAt);
+    guard.policyHash = cfg.policyHash;
+  }
+
+  for (const p of priced) {
+    try {
+      const [, answer, , updatedAt] = decodeAbiParameters(
+        [{ type: 'uint80' }, { type: 'int256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint80' }],
+        r[p.iRound] as Hex,
+      );
+      const decimals = Number(BigInt(r[p.iDecimals] as string));
+      if (answer <= 0n) throw new Error('non-positive answer');
+      if (now - Number(updatedAt) > MAX_PRICE_AGE) throw new Error('stale');
+      prices[p.key] = Number(answer) / 10 ** decimals;
+    } catch (e) {
+      problems.push(`No usable price from feed ${p.feed} (${(e as Error).message}).`);
+    }
+  }
+
+  let sim: Facts['sim'] = null;
+  try {
+    const [ok, , deltas] = decodeAbiParameters(SIM_ABI[0].outputs, r[iSim] as Hex);
+    const map: Record<string, string> = { native: deltas[0]!.toString() };
+    tokenAddrs.forEach((t, i) => (map[lc(t)] = deltas[i + 1]!.toString()));
+    sim = { ok, deltas: map };
+  } catch {
+    problems.push('The transaction could not be simulated.');
+  }
+
+  const tokenInfo = new Map(policy.tokens.map((t) => [lc(t.address), t]));
+  const receipt = (hash: Hex) => {
+    const i = receiptIndex.get(lc(hash));
+    const rc = i === undefined ? null : (r[i] as any);
+    if (!rc || rc.status !== '0x1' || BigInt(rc.blockNumber) > blockNumber) return null;
+    return rc as { logs: { address: string; topics: string[]; data: string }[] };
+  };
+  /** The Safe transaction hashes a receipt shows this Safe executing, and whether each succeeded. */
+  const executedIn = (rc: NonNullable<ReturnType<typeof receipt>>) => {
+    const out = new Map<string, boolean>();
+    for (const l of rc.logs) {
+      if (l.address !== lc(safe)) continue;
+      const success = l.topics[0] === EXECUTION_SUCCESS_TOPIC;
+      if (!success && l.topics[0] !== EXECUTION_FAILURE_TOPIC) continue;
+      // Safe 1.4.1 indexes the hash; 1.3.0 puts it first in the data.
+      out.set(lc(l.topics.length > 1 ? l.topics[1]! : l.data.slice(0, 66)), success);
+    }
+    return out;
+  };
+  const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) =>
+    rc.logs.filter(
+      (l) => tokenInfo.has(l.address) && l.topics.length === 3 && l.topics[0] === TRANSFER_TOPIC && l.topics[1] === safeTopic,
+    );
+
+  // Outflow in the window: every transaction the Safe executed since the window opened.
+  let outflowUsdInWindow = 0;
+  const rawThen = r[iNonceThen] as string;
+  const nonceThen = rawThen && rawThen.length > 2 ? BigInt(rawThen) : 0n;
+  if (policy.rules.outflowLimit) {
+    const byNonce = new Map(input.history.map((h) => [h.tx.nonce, h]));
+    const counted = new Set<string>();
+    for (let n = nonceThen; n < nonce; n++) {
+      const h = byNonce.get(n);
+      const rc = h && receipt(h.executionTxHash);
+      const ok = h && rc ? executedIn(rc).get(lc(safeTxHash(chainId, safe, h.tx))) : undefined;
+      if (!h || !rc || ok === undefined) {
+        problems.push(`The Safe's transaction at nonce ${n} could not be confirmed, so recent outflow is unknown.`);
+        continue;
+      }
+      if (!ok) continue; // executed and failed: nothing moved
+      if (!counted.has(lc(h.executionTxHash))) {
+        counted.add(lc(h.executionTxHash));
+        for (const l of paidTo(rc)) {
+          const t = tokenInfo.get(l.address)!;
+          const p = prices[l.address];
+          if (p !== undefined) outflowUsdInWindow += (Number(BigInt(l.data)) / 10 ** t.decimals) * p;
+        }
+      }
+      for (const e of decodeEffects(h.tx, { safe, guard: input.guard })) {
+        if (e.kind === 'nativeTransfer' && prices.native !== undefined) {
+          outflowUsdInWindow += (Number(e.amount) / 1e18) * prices.native;
+        }
+      }
+    }
+  }
+
+  // Known recipients: each claim needs a receipt showing the Safe paying that address.
+  const known = new Set<string>();
+  for (const p of priorPayments) {
+    const rc = receipt(p.txHash);
+    if (!rc) continue;
+    const who = lc(p.recipient);
+    if (paidTo(rc).some((l) => `0x${l.topics[2]!.slice(26)}` === who)) {
+      known.add(who);
+    } else if (p.tx && executedIn(rc).get(lc(safeTxHash(chainId, safe, p.tx))) === true) {
+      const paid = decodeEffects(p.tx, { safe, guard: input.guard }).some(
+        (e) => e.kind === 'nativeTransfer' && lc(e.to) === who,
+      );
+      if (paid) known.add(who);
+    }
+  }
+  const knownRecipients = [...known];
+
+  return {
+    blockNumber,
+    guard,
+    facts: { now, nonce, prices, knownRecipients, outflowUsdInWindow, sim },
+    problems,
+  };
+}
