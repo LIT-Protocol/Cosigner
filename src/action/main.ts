@@ -10,6 +10,7 @@ import { providersFor, type RpcKeys } from '../facts/rpc.js';
 import { policyHash, txFromJson } from '../policy/canonical.js';
 import { decodeEffects } from '../policy/decode.js';
 import { evaluate } from '../policy/evaluate.js';
+import { validatePolicy } from '../policy/validate.js';
 import type { Address, Hex, Policy, Reason, SafeTxJson, Verdict } from '../policy/types.js';
 import {
   APPROVAL_TYPES,
@@ -31,6 +32,8 @@ export interface ActionConfig {
 }
 
 export interface ActionParams {
+  /** "address" returns only this co-signer's address. Default: evaluate `tx`. */
+  op?: 'address' | 'evaluate';
   tx: SafeTxJson;
   policy: Policy;
   /** Transactions this Safe executed inside the outflow window. Checked against receipts. */
@@ -68,10 +71,9 @@ export async function run(config: ActionConfig, params: ActionParams): Promise<A
   const me = account.address.toLowerCase() as Address;
   const { chainId, safe } = config;
 
-  const policy = params.policy;
-  if (policy.version !== 1 || policy.chainId !== chainId || policy.safe.toLowerCase() !== safe.toLowerCase()) {
-    throw new Error('policy is for a different Safe');
-  }
+  if (params.op === 'address') return { cosigner: me, chainId, safe } as ActionResult;
+
+  const policy = validatePolicy(params.policy, chainId, safe);
   const tx = txFromJson(params.tx);
   const hash = safeTxHash(chainId, safe, tx);
   const pHash = policyHash(policy);

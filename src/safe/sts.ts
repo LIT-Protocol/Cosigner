@@ -1,5 +1,6 @@
 // Client for the Safe Transaction Service, where owners propose and sign transactions off-chain.
 // Nothing it returns is trusted: the co-signer recomputes every hash and reads state from chain.
+import { getAddress } from 'viem';
 import { chain } from '../chains.js';
 import type { Address, Hex, SafeTxJson } from '../policy/types.js';
 
@@ -50,7 +51,7 @@ export class SafeService {
   }
 
   async info(chainId: number, safe: Address): Promise<SafeInfo | null> {
-    const j = await this.get(chainId, `/v1/safes/${safe}/`);
+    const j = await this.get(chainId, `/v1/safes/${getAddress(safe)}/`);
     if (!j) return null;
     return { ...j, nonce: Number(j.nonce), version: j.version ?? null };
   }
@@ -59,7 +60,7 @@ export class SafeService {
   async pending(chainId: number, safe: Address, nonce: number, limit = 20): Promise<ProposedTx[]> {
     const j = await this.get(
       chainId,
-      `/v2/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&ordering=nonce&limit=${limit}`,
+      `/v2/safes/${getAddress(safe)}/multisig-transactions/?executed=false&nonce__gte=${nonce}&ordering=nonce&limit=${limit}`,
     );
     return (j?.results ?? []).map(toProposed);
   }
@@ -68,7 +69,7 @@ export class SafeService {
   async executedSince(chainId: number, safe: Address, since: Date, limit = 100): Promise<ProposedTx[]> {
     const j = await this.get(
       chainId,
-      `/v2/safes/${safe}/multisig-transactions/?executed=true&execution_date__gte=${encodeURIComponent(since.toISOString())}&limit=${limit}`,
+      `/v2/safes/${getAddress(safe)}/multisig-transactions/?executed=true&execution_date__gte=${encodeURIComponent(since.toISOString())}&limit=${limit}`,
     );
     return (j?.results ?? []).map(toProposed);
   }
@@ -82,7 +83,7 @@ export class SafeService {
     safe: Address,
     recipient: Address,
   ): Promise<{ recipient: Address; txHash: Hex; tx?: SafeTxJson } | null> {
-    const j = await this.get(chainId, `/v1/safes/${safe}/transfers/?to=${recipient}&limit=10`);
+    const j = await this.get(chainId, `/v1/safes/${getAddress(safe)}/transfers/?to=${getAddress(recipient)}&limit=10`);
     const out = (j?.results ?? []).filter((t: any) => t.from?.toLowerCase() === safe.toLowerCase() && t.transactionHash);
     const erc20 = out.find((t: any) => t.type === 'ERC20_TRANSFER');
     if (erc20) return { recipient, txHash: erc20.transactionHash };
@@ -90,7 +91,7 @@ export class SafeService {
     if (!ether) return null;
     const m = await this.get(
       chainId,
-      `/v2/safes/${safe}/multisig-transactions/?transaction_hash=${ether.transactionHash}&limit=1`,
+      `/v2/safes/${getAddress(safe)}/multisig-transactions/?transaction_hash=${ether.transactionHash}&limit=1`,
     );
     const tx = m?.results?.[0];
     return tx ? { recipient, txHash: ether.transactionHash, tx: toProposed(tx).tx } : null;
