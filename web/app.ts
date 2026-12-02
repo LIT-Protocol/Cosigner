@@ -3,6 +3,9 @@
 import { getAddress } from 'viem';
 import { createSiweMessage } from 'viem/siwe';
 import type { Policy } from '../src/policy/types.js';
+import { createAnalytics } from './lit-analytics.js';
+
+const analytics = createAnalytics('cosigner');
 
 type Child = Node | string | null | undefined | false;
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, any> = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
@@ -46,10 +49,12 @@ async function signIn(errorBox: HTMLElement) {
   errorBox.textContent = '';
   const eth = (window as any).ethereum;
   if (!eth) {
+    analytics.capture('sign_in_failed', { outcome: 'no_wallet' });
     errorBox.textContent = 'No wallet found in this browser. Install MetaMask or Rabby, or open this page in your wallet’s browser.';
     return;
   }
   try {
+    analytics.capture('sign_in_started');
     const [account] = await eth.request({ method: 'eth_requestAccounts' });
     const chainId = Number(await eth.request({ method: 'eth_chainId' }));
     const { nonce } = await api('/api/auth/nonce');
@@ -67,7 +72,9 @@ async function signIn(errorBox: HTMLElement) {
     const signature = await eth.request({ method: 'personal_sign', params: [message, account] });
     await api('/api/auth/login', { method: 'POST', body: { message, signature } });
     await boot();
+    analytics.capture('sign_in_completed');
   } catch (e: any) {
+    analytics.capture('sign_in_failed', { outcome: e?.code === 4001 ? 'cancelled' : 'error' });
     errorBox.textContent = e?.code === 4001 ? 'Sign-in was cancelled in the wallet.' : (e?.message ?? 'Sign-in failed.');
   }
 }
@@ -81,7 +88,7 @@ function header() {
     el('span', { class: 'spacer' }),
     me.address && el('span', { class: 'mono muted small' }, short(me.address)),
     me.address &&
-      el('button', { onclick: async () => { await api('/api/auth/logout', { method: 'POST', body: {} }); await boot(); } }, 'Sign out'),
+      el('button', { onclick: async () => { await api('/api/auth/logout', { method: 'POST', body: {} }); analytics.reset(); await boot(); } }, 'Sign out'),
   );
 }
 
@@ -123,6 +130,7 @@ async function home() {
     add.textContent = 'Checking…';
     try {
       const s = await api('/api/safes', { method: 'POST', body: { chainId: Number(chainSel.value), address: addr.value.trim(), label: label.value } });
+      analytics.capture('safe_added', { chain: s.chain, threshold: s.threshold ?? 0, owners: s.owners.length });
       location.hash = `#/safe/${s.id}`;
     } catch (e: any) {
       err.textContent = e.message;
@@ -266,6 +274,7 @@ function planButton(s: any, kind: string, label: string, extra = '') {
     try {
       const p = await api(`/api/safes/${s.id}/plan/${kind}${extra}`);
       download(`cosigner-${kind}-${short(s.address)}.json`, p.transactionBuilder);
+      analytics.capture('enforcement_plan_downloaded', { operation: kind, chain: s.chain });
     } catch (e: any) {
       err.textContent = ` ${e.message}`;
     }
@@ -337,6 +346,7 @@ function rulesEditor(s: any) {
     save.disabled = true;
     try {
       await api(`/api/safes/${s.id}/policy`, { method: 'PUT', body: p });
+      analytics.capture('policy_saved', { chain: s.chain, mode: s.enforcing ? 'enforcing' : 'watching' });
       await render();
     } catch (e: any) {
       err.textContent = e.message;
@@ -397,6 +407,7 @@ function enforcement(s: any) {
       try {
         const p = await api(`/api/safes/${s.id}/plan/enable?exitDays=${days.value}`);
         download(`cosigner-enable-${short(s.address)}.json`, p.transactionBuilder);
+        analytics.capture('enforcement_plan_downloaded', { operation: 'enable', chain: s.chain });
       } catch (e: any) {
         err.textContent = ` ${e.message}`;
       }
@@ -438,6 +449,7 @@ function alerts(s: any) {
     err.textContent = ok.textContent = '';
     try {
       await api(`/api/safes/${s.id}/settings`, { method: 'PUT', body: { label: name.value, webhookUrl: url.value.trim() || null } });
+      analytics.capture('settings_saved', { mode: url.value.trim() ? 'alerts_on' : 'alerts_off' });
       ok.textContent = 'Saved.';
     } catch (e: any) {
       err.textContent = e.message;
@@ -519,9 +531,12 @@ async function render(auto = false) {
   window.clearTimeout(timer);
   const wrap = el('div', { class: 'wrap' }, header());
   try {
-    if (!me.address && !me.admin) wrap.append(landing());
-    else {
+    if (!me.address && !me.admin) {
+      analytics.page('/app/sign-in');
+      wrap.append(landing());
+    } else {
       const m = location.hash.match(/^#\/safe\/(\d+)$/);
+      analytics.page(m ? '/app/safe' : '/app/safes');
       wrap.append(m ? await safeView(m[1]!) : await home());
       if (m) timer = window.setTimeout(() => void refresh(), 20_000);
     }
@@ -545,6 +560,7 @@ async function refresh() {
 
 async function boot() {
   me = await api('/api/me');
+  if (me.address) analytics.identify(`wallet:${me.address}`);
   dirty = false;
   await render();
 }

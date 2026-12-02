@@ -66,6 +66,24 @@ web/              the dashboard (/app) and the public pages: home, exposure repo
   `SCAN_DAILY_LIMIT` fresh reports a day so they cannot use up the Safe API quota.
 - Operators can list both with the admin token: `GET /api/admin/leads` and `GET /api/admin/scans`.
 
+## Analytics
+
+Product events go to Lit's PostHog project through `web/lit-analytics.js`, a copy of the shared
+module in LIT-Protocol/chipotle (`lit-static/analytics.js`). It shares the `lit_analytics_v1`
+visitor cookie with litprotocol.com, sends only the events the code names, loads no remote script,
+and never sends a Safe or wallet address in an event. A signed-in owner is identified as
+`wallet:0x…`. Events are sent only from `cosigner.litprotocol.com`.
+
+| Event | When |
+|---|---|
+| `$pageview` | Each public page; `/app/sign-in`, `/app/safes`, `/app/safe` in the dashboard |
+| `product_cta_clicked`, `plan_selected` | A link to the dashboard, report, pricing, a plan, or the source |
+| `report_viewed`, `report_failed`, `report_link_copied` | The exposure report |
+| `access_requested` | The pricing page form |
+| `sign_in_started`, `sign_in_completed`, `sign_in_failed` | Wallet sign-in |
+| `safe_added`, `policy_saved`, `settings_saved`, `enforcement_plan_downloaded` | The dashboard |
+| `safe_enrolled`, `enforcement_enabled`, `enforcement_ended` | Sent by the server (`src/server/analytics.ts`) |
+
 ## Deployments
 
 `CosignerGuard` (unaudited) is at `0xCD693Eb5E7d3A6303b3CabBBFe191B26081B5B84` on Ethereum, Base
