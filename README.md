@@ -4,7 +4,7 @@ An extra required signer for a Safe treasury that can only refuse or delay. The 
 held in a Lit enclave. It approves a transaction only when the transaction passes the team's own
 rules, and the owners can always remove it after a delay.
 
-Status: early. Monitor mode works end to end. The guard contract is written and tested but has not
+Status: early. Monitor mode works end to end, with the action running in the Lit enclave. The guard contract is written and tested but has not
 been audited or deployed, so nothing here should protect real funds yet.
 
 ## How it works
@@ -68,6 +68,7 @@ Evaluate a real Safe's queue from the command line (needs the keys in `.env`):
 ```
 npm run check -- 1 0xYourSafe                # what is queued now
 npm run check -- 1 0xYourSafe --executed 5   # replay its last five transactions
+npm run enclave-check -- 1 0xYourSafe        # the enclave key is stable, per-Safe, and signs its verdicts
 ```
 
 Run the service:
@@ -81,3 +82,10 @@ curl -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json'
 ```
 
 Supported chains: Ethereum, Base, Arbitrum.
+
+Works with Safe 1.3.0 and later. On versions before 1.5, modules already enabled on a Safe are not
+subject to any guard, so check a Safe's modules before relying on this.
+
+## License
+
+MIT
