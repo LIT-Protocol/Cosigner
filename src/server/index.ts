@@ -8,6 +8,7 @@ import type { Address, Hex } from '../policy/types.js';
 import { validatePolicy } from '../policy/validate.js';
 import { SafeService } from '../safe/sts.js';
 import { Auth, type Who } from './auth.js';
+import { track } from './analytics.js';
 import { connect, migrate } from './db.js';
 import { clientIp, RateLimit } from './limit.js';
 import { notify, validWebhook } from './notify.js';
@@ -211,6 +212,7 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
         template,
       ],
     );
+    if (who.kind === 'owner') track(origin, `wallet:${who.address}`, 'safe_enrolled', { chain: chain(chainId).name, threshold: state.threshold, owners: state.owners.length });
     await worker.pollSafe(rows[0]!);
     return present((await db.query<SafeRow>('select * from safes where id = $1', [rows[0]!.id])).rows[0]!);
   }
@@ -367,7 +369,7 @@ const STATIC: Record<string, string> = {
   '/favicon.svg': 'favicon.svg',
 };
 const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
-const CSP = "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const CSP = "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://us.i.posthog.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 function send(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });

@@ -1,6 +1,7 @@
 // Script for the public pages: the exposure report and the access request form. DOM calls only, so
 // nothing from the network is ever parsed as HTML.
 import type { ScanReport } from '../src/server/scan.js';
+import { createAnalytics } from './lit-analytics.js';
 
 type Child = Node | string | null | undefined | false;
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, any> = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
@@ -18,6 +19,24 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string,
 const usd = (n: number) => `$${n.toLocaleString('en-US', { maximumFractionDigits: n < 100 ? 2 : 0 })}`;
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const query = new URLSearchParams(location.search);
+
+// ---------------------------------------------------------------- analytics
+
+const analytics = createAnalytics('cosigner');
+const section = location.pathname.replace(/\/$/, '') || '/';
+analytics.page(section);
+/** Which link was followed, by where it goes. Addresses are never sent. */
+const DESTINATIONS: Record<string, string> = { '/app': 'dashboard', '/scan': 'scan', '/pricing': 'pricing', 'github.com': 'source', 'litprotocol.com': 'marketing' };
+document.addEventListener('click', (e) => {
+  const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+  if (!(a instanceof HTMLAnchorElement)) return;
+  const destination = a.host === location.host ? DESTINATIONS[a.pathname.replace(/\/$/, '')] : DESTINATIONS[a.hostname];
+  if (!destination) return;
+  const plan = new URLSearchParams(a.search).get('plan');
+  if (destination === 'pricing' && plan) analytics.capture('plan_selected', { plan, section });
+  else analytics.capture('product_cta_clicked', { destination, section });
+});
+const band = (usd: number) => (usd < 1 ? 'none' : usd < 1e5 ? 'under_100k' : usd < 1e6 ? '100k_1m' : usd < 1e7 ? '1m_10m' : usd < 1e8 ? '10m_100m' : 'over_100m');
 
 // ---------------------------------------------------------------- exposure report
 
@@ -107,6 +126,7 @@ function renderReport(r: Report): HTMLElement {
           'button',
           {
             onclick: async () => {
+              analytics.capture('report_link_copied', { chain: r.chain });
               await navigator.clipboard.writeText(link).then(() => (copied.textContent = 'Link copied.'), () => (copied.textContent = link));
             },
           },
@@ -128,8 +148,21 @@ async function runScan(box: HTMLElement, safe: string, chainId: string) {
   try {
     const res = await fetch(`/api/scan?safe=${encodeURIComponent(safe)}${chainId ? `&chainId=${encodeURIComponent(chainId)}` : ''}`);
     const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(json.error ?? `the report failed (${res.status})`);
+    if (!res.ok) {
+      analytics.capture('report_failed', { outcome: String(res.status) });
+      throw new Error(json.error ?? `the report failed (${res.status})`);
+    }
     box.replaceChildren(renderReport(json));
+    const r: Report = json;
+    analytics.capture('report_viewed', {
+      chain: r.chain,
+      threshold: r.setup.threshold,
+      owners: r.setup.owners,
+      guard: r.setup.cosigner ? 'cosigner' : r.setup.guard ? 'other' : 'none',
+      modules: r.setup.modules.length,
+      high_findings: r.findings.filter((f) => f.level === 'high').length,
+      funds_band: band(r.funds.usd),
+    });
     document.title = `${short(json.address)} on ${json.chain} | Safe exposure report`;
   } catch (e) {
     const m = (e as Error).message;
@@ -169,6 +202,7 @@ if (leadForm) {
       if (!res.ok) throw new Error(json.error ?? `the request failed (${res.status})`);
       msg.className = 'err ok';
       msg.textContent = 'Thank you. We will email you shortly.';
+      analytics.capture('access_requested', { plan: String(data.plan ?? ''), mode: data.safe ? 'with_safe' : 'no_safe' });
       leadForm.reset();
     } catch (err) {
       const m = (err as Error).message;

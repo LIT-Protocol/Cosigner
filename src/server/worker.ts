@@ -9,6 +9,7 @@ import { decodeEffects } from '../policy/decode.js';
 import type { Address, Hex, Policy, SafeTxJson } from '../policy/types.js';
 import { safeTxHash } from '../safe/hash.js';
 import type { SafeService } from '../safe/sts.js';
+import { track } from './analytics.js';
 import type { Db } from './db.js';
 import { notify } from './notify.js';
 import { isEnforcing, type GuardState, type Onchain } from './onchain.js';
@@ -120,6 +121,14 @@ export class Worker {
       ],
     );
     const enforcing = isEnforcing(state.guard, guard, safe.cosigner);
+    // The step that matters most happens on-chain, where no browser sees it.
+    if (safe.created_by && safe.nonce !== null && enforcing !== isEnforcing(safe.guard_state, guard, safe.cosigner)) {
+      track(new URL(this.cfg.publicOrigin), `wallet:${safe.created_by}`, enforcing ? 'enforcement_enabled' : 'enforcement_ended', {
+        chain: chain(safe.chain_id).name,
+        threshold: state.threshold,
+        owners: state.owners.length,
+      });
+    }
 
     const pending = await this.sts.pending(safe.chain_id, safe.address, nonce, 30);
     const live = new Set<string>();
