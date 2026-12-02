@@ -59,6 +59,8 @@ export interface WorkerConfig {
 }
 
 const MINUTE = 60_000;
+/** How long a passed transaction with no reported execution is looked up again. */
+const SETTLE_MINUTES = 15;
 
 export class Worker {
   private priorCache = new Map<string, { at: number; value: Awaited<ReturnType<SafeService['priorPayment']>> }>();
@@ -105,12 +107,18 @@ export class Worker {
       safe = { ...safe, policy: safe.pending_policy, policy_hash: safe.pending_policy_hash!, pending_policy: null, pending_policy_hash: null };
       await this.db.query('update safes set policy = pending_policy, policy_hash = pending_policy_hash, pending_policy = null, pending_policy_hash = null where id = $1', [safe.id]);
     }
-    await this.db.query('update safes set owners = $2, guard_state = $3, nonce = $4 where id = $1', [
-      safe.id,
-      state.owners,
-      state.guard ? JSON.stringify(state.guard) : null,
-      nonce,
-    ]);
+    // Threshold, version and modules come from the chain, so they are right for a Safe the Safe
+    // Transaction Service has not indexed yet and stay right when the owners change them.
+    await this.db.query(
+      `update safes set owners = $2, guard_state = $3, nonce = $4, info = coalesce(info, '{}'::jsonb) || $5::jsonb where id = $1`,
+      [
+        safe.id,
+        state.owners,
+        state.guard ? JSON.stringify(state.guard) : null,
+        nonce,
+        JSON.stringify({ threshold: state.threshold, modules: state.modules, ...(state.version ? { version: state.version } : {}) }),
+      ],
+    );
     const enforcing = isEnforcing(state.guard, guard, safe.cosigner);
 
     const pending = await this.sts.pending(safe.chain_id, safe.address, nonce, 30);
@@ -132,18 +140,26 @@ export class Worker {
       `select * from transactions where safe_id = $1 and status = 'queued' order by nonce`,
       [safe.id],
     );
+    // A passed nonce means the transaction was executed or replaced. The Safe Transaction Service
+    // can report an execution some time after the chain does, so "replaced" is looked up again for
+    // a while before it is taken as final.
     const passed = queued.filter((t) => t.nonce < nonce);
-    if (passed.length) {
-      const since = new Date(Math.min(...passed.map((t) => t.created_at.getTime())) - 60 * MINUTE);
+    const { rows: unsettled } = await this.db.query<TxRow>(
+      `select * from transactions where safe_id = $1 and status = 'dropped' and execution_tx is null
+         and settled_at > now() - interval '${SETTLE_MINUTES} minutes'`,
+      [safe.id],
+    );
+    const check = [...passed, ...unsettled];
+    if (check.length) {
+      const since = new Date(Math.min(...check.map((t) => t.created_at.getTime())) - 60 * MINUTE);
       const done = await this.sts.executedSince(safe.chain_id, safe.address, since, 100);
       const byHash = new Map(done.map((d) => [d.safeTxHash.toLowerCase(), d]));
-      for (const t of passed) {
+      for (const t of check) {
         const d = byHash.get(t.safe_tx_hash);
-        await this.db.query('update transactions set status = $2, execution_tx = $3 where id = $1', [
-          t.id,
-          d ? 'executed' : 'dropped',
-          d?.transactionHash ?? null,
-        ]);
+        await this.db.query(
+          'update transactions set status = $2, execution_tx = $3, settled_at = coalesce(settled_at, now()) where id = $1',
+          [t.id, d ? 'executed' : 'dropped', d?.transactionHash ?? null],
+        );
       }
     }
     for (const t of queued) {
@@ -240,7 +256,10 @@ export class Worker {
       );
       console.log(`${chain(safe.chain_id).name} ${safe.address} nonce ${t.nonce}: ${decision}`);
 
-      if (safe.webhook_url && t.notified !== decision && (decision !== 'sign' || t.notified !== null || enforcing)) {
+      // A refusal only because history could not be established yet is retried within a minute and
+      // usually clears. It is not worth an alert.
+      const unsettled = decision === 'refuse' && result.verdict.reasons.every((r) => r.level !== 'refuse' || r.rule === 'facts');
+      if (safe.webhook_url && !unsettled && t.notified !== decision && (decision !== 'sign' || t.notified !== null || enforcing)) {
         const word = decision === 'sign' ? (enforcing ? 'Co-signed' : 'Would co-sign') : decision === 'hold' ? 'Held' : enforcing ? 'Refused' : 'Would refuse';
         const why = result.verdict.reasons.filter((r) => r.level === 'refuse' || r.level === 'hold').map((r) => `• ${r.message}`);
         await notify(

@@ -288,8 +288,12 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
+  if (origin.protocol === 'https:') res.setHeader('strict-transport-security', 'max-age=31536000');
   try {
-    if (url.pathname === '/health') return send(res, 200, { ok: true, runner: runner.kind });
+    if (url.pathname === '/health') {
+      await db.query('select 1');
+      return send(res, 200, { ok: true, runner: runner.kind });
+    }
     if (url.pathname.startsWith('/api/')) return send(res, 200, await api(req, res, url));
     const file = STATIC[url.pathname];
     if (file && req.method === 'GET' && existsSync(new URL(file, webDir))) {
