@@ -137,7 +137,8 @@ npm run live-enforce -- 8453
 ## Deploy
 
 The `Dockerfile` builds the dashboard and starts the service. It needs a Postgres database and the
-variables in `.env.example`. Migrations run at start. `GET /health` answers when it is up.
+variables in `.env.example`. Migrations run at start. `GET /health` answers when it is up; set it as the
+service's health check path in Railway's settings.
 
 Supported chains: Ethereum, Base, Arbitrum.
 
