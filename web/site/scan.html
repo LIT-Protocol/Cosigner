@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Check a Safe | Lit Cosigner</title>
+<meta name="description" content="A free exposure report for any Safe on Ethereum, Base or Arbitrum: what a bad transaction could do with its current setup.">
+<meta property="og:title" content="Safe exposure report">
+<meta property="og:description" content="What could a bad transaction do to this Safe today? A free report from public chain data.">
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<!--header-->
+<main>
+<section class="page-head">
+  <h1>What could a bad transaction do to your Safe?</h1>
+  <p class="lede">Paste a Safe address. The report reads its setup, balances and recent history from the chain and says what stands between a malicious transaction and your funds.</p>
+  <form class="scanform" id="scan-form" action="/scan" method="get">
+    <div class="row">
+      <label class="sr" for="safe">Safe address</label>
+      <input class="addr" id="safe" name="safe" placeholder="0x… or base:0x…" autocomplete="off" spellcheck="false" required>
+      <label class="sr" for="chainId">Chain</label>
+      <select id="chainId" name="chainId">
+        <option value="">Find the chain</option>
+        <option value="1">Ethereum</option>
+        <option value="8453">Base</option>
+        <option value="42161">Arbitrum</option>
+      </select>
+      <button class="primary" type="submit">Check this Safe</button>
+    </div>
+    <p class="small muted">No sign-in. Everything it reads is public. Ethereum, Base and Arbitrum.</p>
+  </form>
+</section>
+<div id="report" aria-live="polite"></div>
+<noscript><p class="note">The report needs JavaScript to load.</p></noscript>
+</main>
+<!--footer-->
+</body>
+</html>

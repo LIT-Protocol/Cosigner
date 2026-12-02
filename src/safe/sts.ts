@@ -74,6 +74,12 @@ export class SafeService {
     return (j?.results ?? []).map(toProposed);
   }
 
+  /** The most recent executed transactions, newest first. */
+  async recentExecuted(chainId: number, safe: Address, limit = 100): Promise<ProposedTx[]> {
+    const j = await this.get(chainId, `/v2/safes/${getAddress(safe)}/multisig-transactions/?executed=true&ordering=-nonce&limit=${limit}`);
+    return (j?.results ?? []).map(toProposed);
+  }
+
   /**
    * Finds one earlier payment from the Safe to `recipient`, as evidence the co-signer can check
    * against the chain. Null if the service knows of none.
