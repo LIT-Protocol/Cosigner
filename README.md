@@ -53,8 +53,18 @@ src/facts/        reads chain facts at one block from every provider
 src/action/       the Lit Action, and runners (Chipotle, or local for development)
 src/safe/         Safe hashing and the Safe Transaction Service client
 src/server/       API, sign-in, Postgres storage, polling worker, approval relayer
-web/              the dashboard
+web/              the dashboard (/app) and the public pages: home, exposure report (/scan), pricing
 ```
+
+## Public pages
+
+- `/` explains the product. `/pricing` lists the plans and takes access requests, which are stored
+  in the `leads` table and, if `LEADS_WEBHOOK_URL` is set, posted to that Slack or Discord channel.
+- `/scan?safe=0x…` is the exposure report for any Safe on the three chains. It reads the Safe's
+  setup and balances from the chain and its last 100 transactions from the Safe Transaction
+  Service (`src/server/scan.ts`). Reports are cached for an hour, limited per caller, and capped at
+  `SCAN_DAILY_LIMIT` fresh reports a day so they cannot use up the Safe API quota.
+- Operators can list both with the admin token: `GET /api/admin/leads` and `GET /api/admin/scans`.
 
 ## Deployments
 

@@ -264,7 +264,7 @@ export class Worker {
         const why = result.verdict.reasons.filter((r) => r.level === 'refuse' || r.level === 'hold').map((r) => `• ${r.message}`);
         await notify(
           safe.webhook_url,
-          [`*${word}*: ${safe.label ?? safe.address} (${chain(safe.chain_id).name}), transaction #${t.nonce}`, ...why, `${this.cfg.publicOrigin}/#/safe/${safe.id}`].join('\n'),
+          [`*${word}*: ${safe.label ?? safe.address} (${chain(safe.chain_id).name}), transaction #${t.nonce}`, ...why, `${this.cfg.publicOrigin}/app#/safe/${safe.id}`].join('\n'),
         );
         await this.db.query('update transactions set notified = $2 where id = $1', [t.id, decision]);
       }

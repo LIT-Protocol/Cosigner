@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lit Cosigner: a signer for your Safe that can only say no</title>
+<meta name="description" content="An extra required signer for a Safe treasury. It checks every transaction against rules you set, it can only refuse or delay, and your owners can always remove it.">
+<meta property="og:title" content="Lit Cosigner">
+<meta property="og:description" content="The signer that can only say no. Rules for your Safe that stolen owner keys cannot get past.">
+<meta property="og:type" content="website">
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<!--header-->
+<main>
+<section class="hero">
+  <div>
+    <h1>The signer that can only say no</h1>
+    <p class="lede">Lit Cosigner is one more required signer on your Safe. It checks every transaction against rules your team sets, and it signs only the ones that pass. It can refuse or delay. It can never move funds.</p>
+    <form class="scanform" action="/scan" method="get">
+      <label for="safe">See what your Safe is exposed to today</label>
+      <div class="row">
+        <input class="addr" id="safe" name="safe" placeholder="0x… or base:0x…" autocomplete="off" spellcheck="false" required>
+        <button class="primary" type="submit">Check this Safe</button>
+      </div>
+      <p class="small muted">Free, no sign-in. Reads public chain data on Ethereum, Base and Arbitrum.</p>
+    </form>
+  </div>
+  <figure class="example" aria-label="Example of a refused transaction">
+    <figcaption>Example</figcaption>
+    <div class="tx">
+      <div class="tx-head"><span class="stamp bad">REFUSED</span><span class="muted small">#214</span><span class="spacer"></span><span class="muted small">3 of 5 owners signed</span></div>
+      <p class="tx-what">Run code from 0x9622…7242 with full control of the Safe</p>
+      <ul>
+        <li class="bad"><i>✕</i><span>DELEGATECALL to a contract that is not on your list.</span></li>
+      </ul>
+      <div class="tx-foot"><span>Three valid signatures. Not executable.</span></div>
+    </div>
+    <div class="tx">
+      <div class="tx-head"><span class="stamp good">CO-SIGNED</span><span class="muted small">#213</span><span class="spacer"></span><span class="muted small">3 of 5 owners signed</span></div>
+      <p class="tx-what">Send 42,000 USDC to Payroll (0x71c7…976f)</p>
+      <ul>
+        <li class="good"><i>✓</i><span>Payroll is on your list.</span></li>
+        <li class="good"><i>✓</i><span>24-hour outflow would be $61,500 of $250,000.</span></li>
+      </ul>
+    </div>
+  </figure>
+</section>
+
+<section class="band">
+  <h3>The gap</h3>
+  <div class="split">
+    <p class="big">A multisig checks who signed. It does not check what they signed.</p>
+    <div>
+      <p>Owners approve what their screens show them. In February 2025, Bybit’s signers approved what looked like a routine transfer. The real transaction handed their Safe to an attacker, and $1.46 billion left in minutes. Every signature was valid.</p>
+      <p>More owners and hardware wallets do not close this gap. A check that runs somewhere your team’s laptops cannot reach does.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h3>How it works</h3>
+  <ol class="how">
+    <li><b>Watch</b><p>Add your Safe and keep using Safe{Wallet} as you do now. Each proposed transaction gets a verdict and the reasons for it. Nothing changes on-chain.</p></li>
+    <li><b>Enforce</b><p>One Safe transaction installs the guard. From then on a transaction needs your owners’ signatures and the co-signer’s approval. Passing transactions are approved in about a minute.</p></li>
+    <li><b>Leave when you like</b><p>Owners can start an exit without the co-signer. After the delay you chose, between 1 and 30 days, the guard steps aside. Lit cannot stop it.</p></li>
+  </ol>
+</section>
+
+<section>
+  <h3>The rules</h3>
+  <div class="rules">
+    <div><b>New recipient delay</b><p>A payment or approval to an address your Safe has never dealt with waits 24 hours. Your team gets an alert and time to notice.</p></div>
+    <div><b>Outflow limit</b><p>A cap on the value that can leave in a day. A drained Safe becomes a bounded loss.</p></div>
+    <div><b>Unknown DELEGATECALL</b><p>Refused unless you listed the contract. Batches through Safe’s standard batch contract are opened and each call inside is checked.</p></div>
+    <div><b>Control changes wait</b><p>New owners, a lower threshold, a new module or a new guard wait 48 hours before they can execute.</p></div>
+    <div><b>Swaps must return value</b><p>The transaction is simulated first. A swap that would return much less than it takes is refused.</p></div>
+    <div><b>Passkey confirmation</b><p>A second confirmation from owners’ passkeys for large payments. <span class="pill">In development</span></p></div>
+  </div>
+  <p class="small muted">You set every number, and you can turn each rule off.</p>
+</section>
+
+<section class="band">
+  <h3>Why trust it</h3>
+  <div class="rules">
+    <div><b>It cannot move funds</b><p>The co-signer is not an owner. Its approval does nothing without your owners’ signatures.</p></div>
+    <div><b>Nobody can change it quietly</b><p>It runs in a Lit enclave, and its key is derived from its own code and your Safe’s address. Different code means a different key, which your Safe would not accept.</p></div>
+    <div><b>Your rules are fixed on-chain</b><p>The guard stores a hash of your policy. Only your Safe can change it, and the co-signer refuses to work from any other.</p></div>
+    <div><b>It does not trust us</b><p>The enclave reads the chain from two independent providers that must agree. Our servers only carry messages.</p></div>
+    <div><b>You can read all of it</b><p>The contract, the rules and the service are <a href="https://github.com/LIT-Protocol/Cosigner" rel="noopener">open source</a>.</p></div>
+    <div><b>If Lit disappears</b><p>Start the exit from your Safe. It needs no approval from anyone, and the delay is the longest you would wait.</p></div>
+  </div>
+</section>
+
+<section class="cta">
+  <h2>Start with a report on your own Safe</h2>
+  <p class="muted">It takes a few seconds and shows what a bad transaction could do today.</p>
+  <p class="row"><a class="btn primary" href="/scan">Check a Safe</a><a class="btn" href="/app">Watch a Safe for free</a><a class="btn" href="/pricing">See pricing</a></p>
+</section>
+</main>
+<!--footer-->
+</body>
+</html>

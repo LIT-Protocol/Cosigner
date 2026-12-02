@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pricing | Lit Cosigner</title>
+<meta name="description" content="Watching a Safe is free. Enforced rules start at $199 a month.">
+<meta property="og:title" content="Lit Cosigner pricing">
+<meta property="og:description" content="Watching a Safe is free. Enforced rules start at $199 a month.">
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<!--header-->
+<main>
+<section class="page-head">
+  <h1>Free to watch. Pay when it enforces.</h1>
+  <p class="lede">Every plan has the same rules and the same exit. You pay for the number of Safes the co-signer protects, not for a share of what is in them.</p>
+</section>
+
+<section class="plans">
+  <div class="plan">
+    <h2>Watch</h2>
+    <p class="price"><b>$0</b></p>
+    <p class="muted">See what the co-signer would do, with nothing changed on-chain.</p>
+    <ul>
+      <li>Up to 5 Safes</li>
+      <li>A verdict and reasons for every proposed transaction</li>
+      <li>Alerts to Slack or Discord</li>
+      <li>All rules, with your own numbers</li>
+    </ul>
+    <a class="btn" href="/app">Start watching</a>
+  </div>
+  <div class="plan featured">
+    <h2>Team</h2>
+    <p class="price"><b>$199</b> <span>a month</span></p>
+    <p class="muted">The rules enforced on one Safe.</p>
+    <ul>
+      <li>Everything in Watch</li>
+      <li>Enforcement on 1 Safe</li>
+      <li>Approvals posted on-chain for you, gas included</li>
+      <li>Email support</li>
+    </ul>
+    <a class="btn primary" href="/pricing?plan=team#access">Request access</a>
+  </div>
+  <div class="plan">
+    <h2>Treasury</h2>
+    <p class="price"><b>$699</b> <span>a month</span></p>
+    <p class="muted">For teams with several Safes or several chains.</p>
+    <ul>
+      <li>Everything in Team</li>
+      <li>Enforcement on up to 5 Safes</li>
+      <li>Help setting your rules from your Safe’s history</li>
+      <li>Support in a shared channel</li>
+    </ul>
+    <a class="btn" href="/pricing?plan=treasury#access">Request access</a>
+  </div>
+  <div class="plan">
+    <h2>Custom</h2>
+    <p class="price"><b>From $2,500</b> <span>a month</span></p>
+    <p class="muted">For exchanges, funds and protocols.</p>
+    <ul>
+      <li>Any number of Safes</li>
+      <li>Rules written for your operations</li>
+      <li>Uptime commitment</li>
+      <li>A named engineer</li>
+    </ul>
+    <a class="btn" href="/pricing?plan=custom#access">Talk to us</a>
+  </div>
+</section>
+<p class="note">Enforcement is in early access. The guard contract has not been audited yet, and paid plans open once the audit is done. Request access and we will set you up in watch mode now and tell you when enforcement is ready for real funds.</p>
+
+<section id="access">
+  <h3>Request access</h3>
+  <form class="card lead" id="lead-form" novalidate>
+    <div class="field"><label for="email">Work email</label><input id="email" name="email" type="email" autocomplete="email" required></div>
+    <div class="field"><label for="lead-safe">Your Safe <span class="muted">(optional)</span></label><input class="addr" id="lead-safe" name="safe" placeholder="0x… or base:0x…" autocomplete="off" spellcheck="false"></div>
+    <div class="field"><label for="plan">Plan</label>
+      <select id="plan" name="plan">
+        <option value="team">Team, $199 a month</option>
+        <option value="treasury">Treasury, $699 a month</option>
+        <option value="custom">Custom</option>
+        <option value="unsure">Not sure yet</option>
+      </select>
+    </div>
+    <div class="field"><label for="note">Anything we should know <span class="muted">(optional)</span></label><textarea id="note" name="note" rows="3" maxlength="1000"></textarea></div>
+    <div class="row"><button class="primary" type="submit">Request access</button><span class="small muted">We reply by email. No newsletter.</span></div>
+    <p class="err" id="lead-msg" role="alert"></p>
+  </form>
+</section>
+
+<section>
+  <h3>Questions</h3>
+  <div class="faq">
+    <details><summary>What can the co-signer do with our funds?</summary><p>Nothing by itself. It is not an owner of your Safe. Its approval only matters for a transaction your owners have already signed, and all it can do with that transaction is approve it, hold it or refuse it.</p></details>
+    <details><summary>What happens if Lit is down, or goes away?</summary><p>Transactions wait while the co-signer is unreachable. If it does not come back, any owner can propose the exit transaction, which needs no approval from the co-signer. After the exit delay you chose (1 to 30 days) the guard lets everything through and you can remove it.</p></details>
+    <details><summary>Could Lit, or someone who breaks into Lit, change our rules?</summary><p>No. A hash of your rules is stored in the guard contract, and only your Safe can change it. The co-signer’s key is derived from its code and your Safe’s address inside a Lit enclave, so different code gets a different key that your Safe does not recognise.</p></details>
+    <details><summary>Does this change how we sign?</summary><p>No. Owners propose and sign in Safe{Wallet} as they do today. A transaction that passes is approved in about a minute, and the approval is posted on-chain for you.</p></details>
+    <details><summary>Which Safes are supported?</summary><p>Safe version 1.3.0 and later on Ethereum, Base and Arbitrum. Before Safe 1.5, modules can move funds without passing any guard, so the report and dashboard point out any modules you have enabled.</p></details>
+    <details><summary>Is it audited?</summary><p>Not yet. The contract is small and its source is public, and an audit comes before any paid plan opens. Until then, use watch mode, or try enforcement on a Safe that holds very little.</p></details>
+    <details><summary>Why a flat price and not a percentage?</summary><p>The work is the same whether your Safe holds one million dollars or one hundred million. A flat price also means we never have a reason to care how much you hold.</p></details>
+  </div>
+</section>
+</main>
+<!--footer-->
+</body>
+</html>
