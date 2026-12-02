@@ -4,8 +4,9 @@ An extra required signer for a Safe treasury that can only refuse or delay. The 
 held in a Lit enclave. It approves a transaction only when the transaction passes the team's own
 rules, and the owners can always remove it after a delay.
 
-Status: early. Monitor mode works end to end, with the action running in the Lit enclave. The guard contract is written and tested but has not
-been audited or deployed, so nothing here should protect real funds yet.
+Status: early. Watching and enforcement both work end to end with the action running in the Lit
+enclave, and a test Safe on Base is enforcing. The guard contract has **not been audited**, so do
+not put a Safe that holds real funds behind it yet.
 
 ## How it works
 
@@ -45,20 +46,39 @@ What keeps this honest:
 ## Layout
 
 ```
-contracts/   CosignerGuard and SimHelper (Foundry)
-src/policy/  rules: decode a transaction, evaluate it against a policy and facts (pure)
-src/facts/   reads chain facts at one block from every provider
-src/action/  the Lit Action, and runners (Chipotle, or local for development)
-src/safe/    Safe hashing and the Safe Transaction Service client
-src/server/  API, Postgres storage and the polling worker
+contracts/        CosignerGuard and SimHelper (Foundry)
+action/releases/  frozen builds of the Lit Action; never edit or delete these
+src/policy/       rules: decode a transaction, evaluate it against a policy and facts (pure)
+src/facts/        reads chain facts at one block from every provider
+src/action/       the Lit Action, and runners (Chipotle, or local for development)
+src/safe/         Safe hashing and the Safe Transaction Service client
+src/server/       API, sign-in, Postgres storage, polling worker, approval relayer
+web/              the dashboard
 ```
+
+## Deployments
+
+`CosignerGuard` (unaudited) is at `0xCD693Eb5E7d3A6303b3CabBBFe191B26081B5B84` on Ethereum, Base
+and Arbitrum, deployed with `npm run deploy-guard`.
+
+## Changing the action
+
+A Safe's co-signer key is derived from the exact bytes of its action: the release it enrolled
+with, plus its chain, address and guard. Anything under `src/action`, `src/policy`, `src/facts`
+or `src/safe/hash.ts` is part of those bytes.
+
+- `npm run release:action` freezes the current build under `action/releases/` and makes it the
+  release new Safes enrol with.
+- Existing Safes keep the release recorded for them, so their keys do not move.
+- Moving an enforcing Safe to a newer release means a new co-signer address, which its owners
+  register with `setCosigner` on the guard.
 
 ## Develop
 
 ```
 npm install
 npm run build:contracts      # needs Foundry; refreshes src/generated/contracts.ts
-npm run build:action         # bundles dist/action.template.js
+npm run build:action         # bundles dist/action.template.js (not yet a release)
 npm test                     # unit tests, plus an end-to-end run on a local chain (needs anvil)
 npm run test:contracts       # Foundry tests for the guard
 ```
@@ -71,15 +91,25 @@ npm run check -- 1 0xYourSafe --executed 5   # replay its last five transactions
 npm run enclave-check -- 1 0xYourSafe        # the enclave key is stable, per-Safe, and signs its verdicts
 ```
 
-Run the service:
+Run the service and open http://localhost:8080:
 
 ```
 createdb cosigner_dev
-cp .env.example .env         # fill in the keys and ADMIN_TOKEN
+cp .env.example .env         # fill it in
 npm run dev
-curl -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
-  -d '{"chainId":1,"address":"0xYourSafe"}' localhost:8080/api/safes
 ```
+
+Run a full enforcement pass on a real chain, with a small test Safe owned by
+`DEPLOYER_PRIVATE_KEY` (the service must be running with `RELAYER_PRIVATE_KEY` set):
+
+```
+npm run live-enforce -- 8453
+```
+
+## Deploy
+
+The `Dockerfile` builds the dashboard and starts the service. It needs a Postgres database and the
+variables in `.env.example`. Migrations run at start. `GET /health` answers when it is up.
 
 Supported chains: Ethereum, Base, Arbitrum.
 

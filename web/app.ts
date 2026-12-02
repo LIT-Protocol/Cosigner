@@ -31,7 +31,10 @@ async function api(path: string, init: { method?: string; body?: unknown } = {})
 }
 
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-const usd = (n: number) => `$${Math.round(n).toLocaleString('en-US')}`;
+const usd = (n: number) => {
+  const digits = Math.abs(n) < 100 ? 2 : 0;
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+};
 const SAFE_PREFIX: Record<number, string> = { 1: 'eth', 8453: 'base', 42161: 'arb1' };
 const root = document.getElementById('app')!;
 let me: { address: string | null; admin: boolean; chains: { id: number; name: string; guard: string | null }[]; relayer: string | null; runner: string };
@@ -213,8 +216,6 @@ function txCard(t: any, s: any) {
   const mark: Record<string, string> = { refuse: '✕', hold: '◷', ok: '✓', warn: '!' };
   const tone: Record<string, string> = { refuse: 'bad', hold: 'warn', ok: 'good', warn: 'warn' };
   const until = v?.decision === 'hold' && v.holdUntil ? new Date(v.holdUntil * 1000) : null;
-  const sim = r?.verdict && s.policy ? null : null;
-  void sim;
 
   return el(
     'div',
@@ -379,7 +380,7 @@ function enforcement(s: any) {
   } else if (s.enforcing) {
     const exiting = g.disableAt !== 0;
     children.push(
-      el('p', {}, exiting ? `Your owners started an exit. The guard stops enforcing on ${new Date(g.disableAt * 1000).toLocaleString()}.` : `Every transaction from this Safe needs the co-signer’s approval. Exit delay: ${Math.round(g.exitDelay / 86400)} days.`),
+      el('p', {}, exiting ? `Your owners started an exit. The guard stops enforcing on ${new Date(g.disableAt * 1000).toLocaleString()}.` : `Every transaction from this Safe needs the co-signer’s approval. Exit delay: ${Math.round(g.exitDelay / 86400)} day${Math.round(g.exitDelay / 86400) === 1 ? '' : 's'}.`),
       s.pendingPolicyHash && el('div', { class: 'note' }, 'A rule change is waiting. Propose it in Safe; the co-signer treats it as a change of control, so your delay applies. ', planButton(s, 'policy', 'Download the transaction'), ' ', el('button', { class: 'link', onclick: async () => { await api(`/api/safes/${s.id}/pending-policy`, { method: 'DELETE' }); await render(); } }, 'Discard the change')),
       el('div', { class: 'row', style: 'margin-top:10px' }, exiting ? planButton(s, 'cancel-exit', 'Cancel the exit') : planButton(s, 'exit', 'Start leaving')),
       el('p', { class: 'muted small' }, 'Each button downloads a file for Safe’s Transaction Builder app. Starting an exit never needs the co-signer.'),
