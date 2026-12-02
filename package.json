@@ -5,14 +5,18 @@
   "scripts": {
     "build:contracts": "cd contracts && forge build && cd .. && tsx scripts/embed-contracts.ts",
     "build:action": "tsx scripts/build-action.ts",
-    "build": "npm run build:action && tsc -p tsconfig.json --noEmit",
+    "build": "npm run build:web",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test \"test/**/*.test.ts\"",
     "test:contracts": "cd contracts && forge test",
-    "dev": "tsx --env-file=.env src/server/index.ts",
+    "dev": "npm run build && tsx --env-file=.env src/server/index.ts",
     "start": "tsx src/server/index.ts",
     "check": "tsx --env-file=.env scripts/check.ts",
-    "enclave-check": "tsx --env-file=.env scripts/enclave-check.ts"
+    "enclave-check": "tsx --env-file=.env scripts/enclave-check.ts",
+    "deploy-guard": "tsx --env-file=.env scripts/deploy-guard.ts",
+    "build:web": "tsx scripts/build-web.ts",
+    "release:action": "tsx scripts/release-action.ts",
+    "live-enforce": "tsx --env-file=.env scripts/live-enforce.ts"
   },
   "dependencies": {
     "pg": "^8.23.1",

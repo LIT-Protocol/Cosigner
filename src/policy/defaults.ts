@@ -20,7 +20,8 @@ export function defaultPolicy(chainId: number, safe: Address): Policy {
       newRecipientDelay: { hours: 24 },
       outflowLimit: { usd: 250_000, windowHours: 24 },
       blockUnknownDelegatecall: true,
-      confirmAbove: { usd: 100_000, confirmations: 2 },
+      // Off until passkey confirmation is built; turning it on now would hold large payments forever.
+      confirmAbove: null,
       authorityDelay: { hours: 48 },
       swapReturns: { minReturnPct: 90 },
     },

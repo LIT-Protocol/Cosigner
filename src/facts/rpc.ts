@@ -1,4 +1,4 @@
-import { chain } from '../chains.js';
+import { network } from './networks.js';
 import { canonicalJson } from '../policy/canonical.js';
 
 export interface Provider {
@@ -13,7 +13,7 @@ export interface RpcKeys {
 
 /** Builds provider URLs from fixed hostnames. Keys are billing credentials, not trust anchors. */
 export function providersFor(chainId: number, keys: RpcKeys): Provider[] {
-  const c = chain(chainId);
+  const c = network(chainId);
   const safeKey = (k: string) => {
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(k)) throw new Error('malformed RPC key');
     return k;

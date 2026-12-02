@@ -16,6 +16,7 @@ const ROUTER = '0x1111111254eeb25477b68fb85ed929f73a960582' as Address;
 const ZERO = '0x0000000000000000000000000000000000000000' as Address;
 const policy: Policy = (() => {
   const p = defaultPolicy(1, SAFE);
+  p.rules.confirmAbove = { usd: 100_000, confirmations: 2 };
   p.allowlist = [
     { address: DEEL, label: 'Deel', role: 'recipient' },
     { address: ROUTER, label: '1inch', role: 'swap' },

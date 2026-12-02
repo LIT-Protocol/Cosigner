@@ -7,7 +7,9 @@ const HOUR = 3600;
 const UNLIMITED = 1n << 128n;
 
 export function formatUsd(n: number): string {
-  return `$${Math.round(n).toLocaleString('en-US')}`;
+  // Whole dollars for real amounts; cents only where rounding would hide the difference.
+  const digits = Math.abs(n) < 100 ? 2 : 0;
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
 function toUnits(amount: bigint, decimals: number): number {

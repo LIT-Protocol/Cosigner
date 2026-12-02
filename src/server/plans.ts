@@ -1,0 +1,71 @@
+// Builds the Safe transactions an owner proposes to turn enforcement on, change the policy or
+// leave, in the format Safe{Wallet}'s Transaction Builder imports.
+import { encodeFunctionData, getAddress, zeroAddress } from 'viem';
+import type { Address, Hex } from '../policy/types.js';
+import { guardAbi, safeAbi } from './onchain.js';
+import type { SafeRow } from './worker.js';
+
+export type PlanKind = 'enable' | 'policy' | 'exit' | 'cancel-exit' | 'remove';
+
+interface Step {
+  to: Address;
+  data: Hex;
+  what: string;
+}
+
+export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDays = 7) {
+  const g = (functionName: any, args: any[] = []) => encodeFunctionData({ abi: guardAbi, functionName, args } as any);
+  let name: string;
+  let steps: Step[];
+  switch (kind) {
+    case 'enable':
+      name = 'Turn on Lit Cosigner';
+      steps = [
+        {
+          to: guard,
+          data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
+          what: `Register this Safe's co-signer and policy with the guard, with a ${exitDelayDays}-day exit delay.`,
+        },
+        {
+          to: safe.address,
+          data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
+          what: 'Install the guard. From here every transaction needs the co-signer.',
+        },
+      ];
+      break;
+    case 'policy':
+      if (!safe.pending_policy_hash) throw new Error('no policy change is waiting');
+      name = 'Change Lit Cosigner policy';
+      steps = [{ to: guard, data: g('setPolicyHash', [safe.pending_policy_hash]), what: 'Register the new policy hash.' }];
+      break;
+    case 'exit':
+      name = 'Start leaving Lit Cosigner';
+      steps = [{ to: guard, data: g('scheduleDisable'), what: 'Start the exit timer. Needs no co-signer approval.' }];
+      break;
+    case 'cancel-exit':
+      name = 'Cancel leaving Lit Cosigner';
+      steps = [{ to: guard, data: g('cancelDisable'), what: 'Cancel the exit timer.' }];
+      break;
+    case 'remove':
+      name = 'Remove Lit Cosigner guard';
+      steps = [
+        {
+          to: safe.address,
+          data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [zeroAddress] }),
+          what: 'Remove the guard from the Safe.',
+        },
+      ];
+      break;
+  }
+  return {
+    name,
+    steps,
+    transactionBuilder: {
+      version: '1.0',
+      chainId: String(safe.chain_id),
+      createdAt: Date.now(),
+      meta: { name, description: '', txBuilderVersion: '1.17.0', createdFromSafeAddress: getAddress(safe.address) },
+      transactions: steps.map((s) => ({ to: getAddress(s.to), value: '0', data: s.data, contractMethod: null, contractInputsValues: null })),
+    },
+  };
+}

@@ -1,5 +1,5 @@
 import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, keccak256, pad, toHex } from 'viem';
-import { chain } from '../chains.js';
+import { network } from './networks.js';
 import { SIM_HELPER_CODE } from '../generated/contracts.js';
 import { decodeEffects } from '../policy/decode.js';
 import type { Address, Effect, Facts, Hex, Policy, SafeTx } from '../policy/types.js';
@@ -119,7 +119,7 @@ export interface Collected {
 export async function collectFacts(input: CollectInput): Promise<Collected> {
   const { chainId, policy, tx, effects, providers, fetchFn } = input;
   const safe = lc(input.safe) as Address;
-  const c = chain(chainId);
+  const c = network(chainId);
   const min = input.minProviders ?? 2;
   const problems: string[] = [];
 

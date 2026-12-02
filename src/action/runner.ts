@@ -1,37 +1,60 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { keccak256, stringToBytes } from 'viem';
 import type { ActionConfig, ActionParams, ActionResult } from './main.js';
 
-let template: string | null = null;
-export function actionTemplate(): string {
-  template ??= readFileSync(new URL('../../dist/action.template.js', import.meta.url), 'utf8');
-  return template;
+const releases = new URL('../../action/', import.meta.url);
+const cache = new Map<string, string>();
+
+/** The hash of the release new Safes enrol with. */
+export function currentRelease(): string {
+  return JSON.parse(readFileSync(new URL('current.json', releases), 'utf8')).sha256;
+}
+
+/** The exact bytes of a released action. Refuses a file that does not match its name. */
+export function release(sha256: string): string {
+  let code = cache.get(sha256);
+  if (!code) {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('bad release hash');
+    code = readFileSync(new URL(`releases/${sha256}.js`, releases), 'utf8');
+    if (createHash('sha256').update(code).digest('hex') !== sha256) throw new Error(`release ${sha256} has been altered`);
+    cache.set(sha256, code);
+  }
+  return code;
 }
 
 /** The exact code of one Safe's co-signer. Its hash decides its key. */
-export function stamp(config: ActionConfig, tpl = actionTemplate()): string {
+export function stamp(config: ActionConfig, template: string): string {
   const fixed = {
     chainId: config.chainId,
     safe: config.safe.toLowerCase(),
     guard: config.guard ? config.guard.toLowerCase() : null,
   };
-  return `const __COSIGNER_CONFIG__ = ${JSON.stringify(fixed)};\n${tpl}`;
+  return `const __COSIGNER_CONFIG__ = ${JSON.stringify(fixed)};\n${template}`;
+}
+
+/** Which co-signer to run: a Safe, the guard it was enrolled with, and the action release. */
+export interface Target extends ActionConfig {
+  /** Release hash. Defaults to the current release. */
+  release?: string;
 }
 
 export interface Runner {
   kind: 'chipotle' | 'local';
-  run(config: ActionConfig, params: ActionParams): Promise<ActionResult>;
+  run(target: Target, params: ActionParams): Promise<ActionResult>;
 }
+
+const codeFor = (t: Target, template?: string) => stamp(t, template ?? release(t.release ?? currentRelease()));
 
 /** Runs the action in the enclave, through Chipotle's public API. */
 export function chipotleRunner(opts: { baseUrl: string; usageKey: string }): Runner {
   return {
     kind: 'chipotle',
-    async run(config, params) {
+    async run(target, params) {
       const res = await fetch(`${opts.baseUrl.replace(/\/$/, '')}/core/v1/lit_action`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': opts.usageKey },
-        body: JSON.stringify({ code: stamp(config), js_params: params }),
+        body: JSON.stringify({ code: codeFor(target), js_params: params }),
       });
       const text = await res.text();
       let envelope: any;
@@ -50,12 +73,13 @@ export function chipotleRunner(opts: { baseUrl: string; usageKey: string }): Run
 /**
  * Runs the same bundle in this process, with a key derived from the code the way the enclave's is.
  * For development and tests only: the key is not secret, so its signatures protect nothing.
+ * `template` overrides the released code, for testing a build that has not been released.
  */
-export function localRunner(opts: { fetch?: typeof fetch } = {}): Runner {
+export function localRunner(opts: { fetch?: typeof fetch; template?: string } = {}): Runner {
   return {
     kind: 'local',
-    async run(config, params) {
-      const code = stamp(config);
+    async run(target, params) {
+      const code = codeFor(target, opts.template);
       const key = keccak256(stringToBytes(`cosigner-local-dev-key:${code}`));
       const Lit = { Actions: { getLitActionPrivateKey: async () => key } };
       const main = new Function('Lit', 'fetch', `${code}\nreturn main;`)(Lit, opts.fetch ?? fetch);

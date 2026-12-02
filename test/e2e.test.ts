@@ -75,7 +75,7 @@ const fetchToAnvil: typeof fetch = (url, init) => {
   assert.ok(/^https:\/\/(eth-mainnet\.g\.alchemy\.com|mainnet\.infura\.io)\//.test(u), `unexpected host ${u}`);
   return fetch(RPC, init);
 };
-const runner = localRunner({ fetch: fetchToAnvil });
+const runner = localRunner({ fetch: fetchToAnvil, template: readFileSync('dist/action.template.js', 'utf8') });
 const rpc = { alchemy: 'testkey-alchemy', infura: 'testkey-infura' };
 
 async function deploy(path: string): Promise<Address> {

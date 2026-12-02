@@ -1,0 +1,120 @@
+// The service's own view of the chain. Used for display, for deciding what to do next and for
+// relaying approvals. The co-signer never relies on any of it.
+import { createPublicClient, createWalletClient, encodeFunctionData, http, parseAbi, type PublicClient } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import { chain } from '../chains.js';
+import { GUARD_SLOT } from '../facts/collect.js';
+import type { Address, Hex } from '../policy/types.js';
+
+export const guardAbi = parseAbi([
+  'struct Config { address cosigner; uint32 exitDelay; uint64 disableAt; bytes32 policyHash; }',
+  'function config(address safe) view returns (Config)',
+  'function approved(address safe, bytes32 safeTxHash) view returns (bool)',
+  'function approve(address safe, bytes32 safeTxHash, bytes signature)',
+  'function setup(address cosigner, bytes32 policyHash, uint32 exitDelay)',
+  'function setPolicyHash(bytes32 policyHash)',
+  'function setCosigner(address cosigner)',
+  'function scheduleDisable()',
+  'function cancelDisable()',
+]);
+export const safeAbi = parseAbi([
+  'function nonce() view returns (uint256)',
+  'function getOwners() view returns (address[])',
+  'function getThreshold() view returns (uint256)',
+  'function setGuard(address guard)',
+]);
+
+export interface GuardState {
+  /** Address in the Safe's guard slot. */
+  installed: Address;
+  cosigner: Address;
+  policyHash: Hex;
+  exitDelay: number;
+  disableAt: number;
+}
+
+export interface SafeState {
+  nonce: number;
+  owners: Address[];
+  threshold: number;
+  guard: GuardState | null;
+}
+
+export class Onchain {
+  private clients = new Map<number, PublicClient>();
+  constructor(
+    private alchemyKey: string,
+    private relayerKey?: Hex,
+  ) {}
+
+  private url(chainId: number) {
+    return `https://${chain(chainId).alchemyHost}/v2/${this.alchemyKey}`;
+  }
+
+  client(chainId: number): PublicClient {
+    let c = this.clients.get(chainId);
+    if (!c) {
+      c = createPublicClient({ transport: http(this.url(chainId), { batch: true }) });
+      this.clients.set(chainId, c);
+    }
+    return c;
+  }
+
+  get relayerAddress(): Address | null {
+    return this.relayerKey ? privateKeyToAccount(this.relayerKey).address : null;
+  }
+
+  async safeState(chainId: number, safe: Address, guard: Address | null): Promise<SafeState> {
+    const c = this.client(chainId);
+    const [nonce, owners, threshold, slot, cfg] = await Promise.all([
+      c.readContract({ address: safe, abi: safeAbi, functionName: 'nonce' }),
+      c.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners' }),
+      c.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold' }),
+      c.getStorageAt({ address: safe, slot: GUARD_SLOT as Hex }),
+      guard ? c.readContract({ address: guard, abi: guardAbi, functionName: 'config', args: [safe] }) : null,
+    ]);
+    return {
+      nonce: Number(nonce),
+      owners: owners.map((o) => o.toLowerCase() as Address),
+      threshold: Number(threshold),
+      guard: cfg
+        ? {
+            installed: `0x${(slot ?? '0x').slice(-40).padStart(40, '0')}` as Address,
+            cosigner: cfg.cosigner.toLowerCase() as Address,
+            policyHash: cfg.policyHash,
+            exitDelay: cfg.exitDelay,
+            disableAt: Number(cfg.disableAt),
+          }
+        : null,
+    };
+  }
+
+  /** Posts the co-signer's approval to the guard, unless it is already there. Returns the tx hash. */
+  async relayApproval(chainId: number, guard: Address, safe: Address, safeTxHash: Hex, signature: Hex): Promise<Hex | 'already'> {
+    if (!this.relayerKey) throw new Error('no relayer key configured');
+    const c = this.client(chainId);
+    if (await c.readContract({ address: guard, abi: guardAbi, functionName: 'approved', args: [safe, safeTxHash] })) return 'already';
+    const info = chain(chainId);
+    const wallet = createWalletClient({
+      account: privateKeyToAccount(this.relayerKey),
+      transport: http(this.url(chainId)),
+      chain: { id: chainId, name: info.name, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: { default: { http: [] } } },
+    });
+    const hash = await wallet.sendTransaction({
+      to: guard,
+      data: encodeFunctionData({ abi: guardAbi, functionName: 'approve', args: [safe, safeTxHash, signature] }),
+    });
+    const receipt = await c.waitForTransactionReceipt({ hash, timeout: 120_000 });
+    if (receipt.status !== 'success') throw new Error(`approval transaction ${hash} reverted`);
+    return hash;
+  }
+}
+
+export function isEnforcing(g: GuardState | null, guard: Address | null, cosigner: Address, now = Date.now() / 1000): boolean {
+  if (!g || !guard) return false;
+  return (
+    g.installed.toLowerCase() === guard.toLowerCase() &&
+    g.cosigner === cosigner.toLowerCase() &&
+    (g.disableAt === 0 || now < g.disableAt)
+  );
+}

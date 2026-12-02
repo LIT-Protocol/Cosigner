@@ -1,16 +1,17 @@
 // Watches enrolled Safes for proposed transactions and asks the co-signer about each one.
-// Nothing here is trusted by the co-signer: this process only fetches, forwards and records.
+// Nothing here is trusted by the co-signer: this process only fetches, forwards, relays and records.
 import type { ActionParams, ActionResult } from '../action/main.js';
 import type { Runner } from '../action/runner.js';
 import { chain } from '../chains.js';
 import type { RpcKeys } from '../facts/rpc.js';
-import { providersFor } from '../facts/rpc.js';
 import { txFromJson } from '../policy/canonical.js';
 import { decodeEffects } from '../policy/decode.js';
 import type { Address, Hex, Policy, SafeTxJson } from '../policy/types.js';
 import { safeTxHash } from '../safe/hash.js';
 import type { SafeService } from '../safe/sts.js';
 import type { Db } from './db.js';
+import { notify } from './notify.js';
+import { isEnforcing, type GuardState, type Onchain } from './onchain.js';
 
 export interface SafeRow {
   id: number;
@@ -19,7 +20,18 @@ export interface SafeRow {
   label: string | null;
   policy: Policy;
   policy_hash: Hex;
+  pending_policy: Policy | null;
+  pending_policy_hash: Hex | null;
   cosigner: Address;
+  /** The guard and action release this Safe's co-signer key was derived with. */
+  guard: Address | null;
+  template_sha: string;
+  owners: Address[];
+  guard_state: GuardState | null;
+  nonce: number | null;
+  webhook_url: string | null;
+  created_by: string | null;
+  info: any;
 }
 
 interface TxRow {
@@ -33,14 +45,17 @@ interface TxRow {
   policy_hash: string | null;
   evaluated_at: Date | null;
   eval_error: string | null;
+  approval_tx: string | null;
+  notified: string | null;
+  created_at: Date;
 }
 
 export interface WorkerConfig {
   rpc: RpcKeys;
-  /** CosignerGuard address per chain, where deployed. */
-  guards: Record<number, Address | null>;
   /** How often a held or refused transaction is looked at again. */
   recheckSeconds: number;
+  /** Where the dashboard lives, for links in alerts. */
+  publicOrigin: string;
 }
 
 const MINUTE = 60_000;
@@ -53,12 +68,10 @@ export class Worker {
     private db: Db,
     private sts: SafeService,
     private runner: Runner,
+    private chainView: Onchain,
     private cfg: WorkerConfig,
   ) {}
 
-  guardFor(chainId: number): Address | null {
-    return this.cfg.guards[chainId] ?? null;
-  }
 
   async pollAll(): Promise<void> {
     const { rows } = await this.db.query<SafeRow>('select * from safes order by id');
@@ -82,24 +95,25 @@ export class Worker {
     }
   }
 
-  /** The Safe's nonce, read from chain so the Safe service is asked only for what is queued. */
-  private async nonce(safe: SafeRow): Promise<number> {
-    const p = providersFor(safe.chain_id, this.cfg.rpc)[0];
-    if (!p) throw new Error('no RPC provider configured');
-    const res = await fetch(p.url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: safe.address, data: '0xaffed0e0' }, 'latest'] }),
-    });
-    const j: any = await res.json();
-    if (!j.result) throw new Error(`could not read nonce: ${JSON.stringify(j).slice(0, 200)}`);
-    return Number(BigInt(j.result));
-  }
-
   private async poll(safe: SafeRow): Promise<void> {
-    const nonce = await this.nonce(safe);
-    const pending = await this.sts.pending(safe.chain_id, safe.address, nonce, 30);
+    const guard = safe.guard;
+    const state = await this.chainView.safeState(safe.chain_id, safe.address, guard);
+    const nonce = state.nonce;
 
+    // A policy saved under enforcement takes effect once the Safe has registered its hash.
+    if (safe.pending_policy && state.guard && state.guard.policyHash.toLowerCase() === safe.pending_policy_hash) {
+      safe = { ...safe, policy: safe.pending_policy, policy_hash: safe.pending_policy_hash!, pending_policy: null, pending_policy_hash: null };
+      await this.db.query('update safes set policy = pending_policy, policy_hash = pending_policy_hash, pending_policy = null, pending_policy_hash = null where id = $1', [safe.id]);
+    }
+    await this.db.query('update safes set owners = $2, guard_state = $3, nonce = $4 where id = $1', [
+      safe.id,
+      state.owners,
+      state.guard ? JSON.stringify(state.guard) : null,
+      nonce,
+    ]);
+    const enforcing = isEnforcing(state.guard, guard, safe.cosigner);
+
+    const pending = await this.sts.pending(safe.chain_id, safe.address, nonce, 30);
     const live = new Set<string>();
     for (const p of pending) {
       // Record only proposals whose fields really hash to what the service says.
@@ -108,13 +122,13 @@ export class Worker {
       await this.db.query(
         `insert into transactions (safe_id, safe_tx_hash, nonce, tx, proposed_at, confirmations)
          values ($1, $2, $3, $4, $5, $6)
-         on conflict (safe_id, safe_tx_hash) do update set confirmations = excluded.confirmations`,
+         on conflict (safe_id, safe_tx_hash) do update set confirmations = excluded.confirmations, status = 'queued'`,
         [safe.id, p.safeTxHash.toLowerCase(), Number(p.tx.nonce), p.tx, p.submissionDate, p.confirmations.length],
       );
     }
 
     // Settle rows that are no longer queued.
-    const { rows: queued } = await this.db.query<TxRow & { created_at: Date }>(
+    const { rows: queued } = await this.db.query<TxRow>(
       `select * from transactions where safe_id = $1 and status = 'queued' order by nonce`,
       [safe.id],
     );
@@ -140,14 +154,33 @@ export class Worker {
 
     const front = queued.filter((t) => t.nonce === nonce && live.has(t.safe_tx_hash));
     const due = front.filter((t) => this.isDue(t, safe));
-    if (!due.length) return;
+    if (due.length) {
+      const windowHours = safe.policy.rules.outflowLimit?.windowHours ?? 24;
+      const history = (await this.sts.executedSince(safe.chain_id, safe.address, new Date(Date.now() - (windowHours + 2) * 60 * MINUTE)))
+        .filter((p) => p.transactionHash)
+        .map((p) => ({ tx: p.tx, executionTxHash: p.transactionHash! }));
+      for (const t of due) await this.evaluate(safe, t, history, enforcing);
+    }
 
-    const windowHours = safe.policy.rules.outflowLimit?.windowHours ?? 24;
-    const history = (await this.sts.executedSince(safe.chain_id, safe.address, new Date(Date.now() - (windowHours + 2) * 60 * MINUTE)))
-      .filter((p) => p.transactionHash)
-      .map((p) => ({ tx: p.tx, executionTxHash: p.transactionHash! }));
-
-    for (const t of due) await this.evaluate(safe, t, history);
+    // Relay any approval that is not on-chain yet (also retries earlier failures).
+    if (enforcing && guard && this.chainView.relayerAddress) {
+      const { rows } = await this.db.query<TxRow>(
+        `select * from transactions where safe_id = $1 and status = 'queued' and nonce = $2 and decision = 'sign' and approval_tx is null`,
+        [safe.id, nonce],
+      );
+      for (const t of rows) {
+        const sig = t.result?.approval?.signature;
+        if (!sig) continue;
+        try {
+          const tx = await this.chainView.relayApproval(safe.chain_id, guard, safe.address, t.safe_tx_hash, sig);
+          await this.db.query('update transactions set approval_tx = $2, approval_error = null where id = $1', [t.id, tx]);
+          console.log(`${safe.address} nonce ${t.nonce}: approval relayed (${tx})`);
+        } catch (e) {
+          await this.db.query('update transactions set approval_error = $2 where id = $1', [t.id, (e as Error).message.slice(0, 500)]);
+          console.error(`relay for ${safe.address} nonce ${t.nonce} failed:`, (e as Error).message);
+        }
+      }
+    }
   }
 
   private isDue(t: TxRow, safe: SafeRow): boolean {
@@ -156,6 +189,9 @@ export class Worker {
     const age = Date.now() - t.evaluated_at.getTime();
     if (t.eval_error) return age > MINUTE;
     if (t.decision === 'sign') return false;
+    // Refused only because something could not be established yet (the Safe service lagging the
+    // chain, usually): try again soon.
+    if (t.result?.verdict.reasons.some((r) => r.rule === 'facts')) return age > MINUTE / 2;
     const until = t.result?.verdict.holdUntil;
     if (t.decision === 'hold' && until && until * 1000 <= Date.now() && age > MINUTE) return true;
     return age > this.cfg.recheckSeconds * 1000;
@@ -164,7 +200,7 @@ export class Worker {
   private async priorPayments(safe: SafeRow, tx: SafeTxJson): Promise<NonNullable<ActionParams['priorPayments']>> {
     const allow = new Set(safe.policy.allowlist.map((a) => a.address.toLowerCase()));
     const who = new Set<string>();
-    for (const e of decodeEffects(txFromJson(tx), { safe: safe.address, guard: this.guardFor(safe.chain_id) })) {
+    for (const e of decodeEffects(txFromJson(tx), { safe: safe.address, guard: safe.guard })) {
       const a = e.kind === 'nativeTransfer' || e.kind === 'erc20Transfer' ? e.to : e.kind === 'erc20Approve' ? e.spender : e.kind === 'call' ? e.to : null;
       if (a && !allow.has(a.toLowerCase())) who.add(a.toLowerCase());
     }
@@ -182,10 +218,10 @@ export class Worker {
     return out;
   }
 
-  private async evaluate(safe: SafeRow, t: TxRow, history: NonNullable<ActionParams['history']>): Promise<void> {
+  private async evaluate(safe: SafeRow, t: TxRow, history: NonNullable<ActionParams['history']>, enforcing: boolean): Promise<void> {
     try {
       const result = await this.runner.run(
-        { chainId: safe.chain_id, safe: safe.address, guard: this.guardFor(safe.chain_id) },
+        { chainId: safe.chain_id, safe: safe.address, guard: safe.guard, release: safe.template_sha },
         {
           tx: t.tx,
           policy: safe.policy,
@@ -196,12 +232,23 @@ export class Worker {
         },
       );
       if (result.safeTxHash.toLowerCase() !== t.safe_tx_hash) throw new Error('co-signer answered for a different transaction');
+      const decision = result.verdict.decision;
       await this.db.query(
         `update transactions set decision = $2, result = $3, first_seen = coalesce(first_seen, $4), policy_hash = $5,
                 evaluated_at = now(), eval_error = null where id = $1`,
-        [t.id, result.verdict.decision, JSON.stringify(result), result.firstSeen ? JSON.stringify(result.firstSeen) : null, safe.policy_hash],
+        [t.id, decision, JSON.stringify(result), result.firstSeen ? JSON.stringify(result.firstSeen) : null, safe.policy_hash],
       );
-      console.log(`${chain(safe.chain_id).name} ${safe.address} nonce ${t.nonce}: ${result.verdict.decision}`);
+      console.log(`${chain(safe.chain_id).name} ${safe.address} nonce ${t.nonce}: ${decision}`);
+
+      if (safe.webhook_url && t.notified !== decision && (decision !== 'sign' || t.notified !== null || enforcing)) {
+        const word = decision === 'sign' ? (enforcing ? 'Co-signed' : 'Would co-sign') : decision === 'hold' ? 'Held' : enforcing ? 'Refused' : 'Would refuse';
+        const why = result.verdict.reasons.filter((r) => r.level === 'refuse' || r.level === 'hold').map((r) => `• ${r.message}`);
+        await notify(
+          safe.webhook_url,
+          [`*${word}*: ${safe.label ?? safe.address} (${chain(safe.chain_id).name}), transaction #${t.nonce}`, ...why, `${this.cfg.publicOrigin}/#/safe/${safe.id}`].join('\n'),
+        );
+        await this.db.query('update transactions set notified = $2 where id = $1', [t.id, decision]);
+      }
     } catch (e) {
       await this.db.query('update transactions set evaluated_at = now(), eval_error = $2, policy_hash = $3 where id = $1', [
         t.id,
