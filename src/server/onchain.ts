@@ -22,6 +22,8 @@ export const safeAbi = parseAbi([
   'function getOwners() view returns (address[])',
   'function getThreshold() view returns (uint256)',
   'function setGuard(address guard)',
+  'function VERSION() view returns (string)',
+  'function getModulesPaginated(address start, uint256 pageSize) view returns (address[] modules, address next)',
 ]);
 
 export interface GuardState {
@@ -37,6 +39,9 @@ export interface SafeState {
   nonce: number;
   owners: Address[];
   threshold: number;
+  /** Null where the Safe does not report one. */
+  version: string | null;
+  modules: Address[];
   guard: GuardState | null;
 }
 
@@ -66,17 +71,24 @@ export class Onchain {
 
   async safeState(chainId: number, safe: Address, guard: Address | null): Promise<SafeState> {
     const c = this.client(chainId);
-    const [nonce, owners, threshold, slot, cfg] = await Promise.all([
+    const [nonce, owners, threshold, slot, cfg, version, modules] = await Promise.all([
       c.readContract({ address: safe, abi: safeAbi, functionName: 'nonce' }),
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners' }),
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold' }),
       c.getStorageAt({ address: safe, slot: GUARD_SLOT as Hex }),
       guard ? c.readContract({ address: guard, abi: guardAbi, functionName: 'config', args: [safe] }) : null,
+      c.readContract({ address: safe, abi: safeAbi, functionName: 'VERSION' }).catch(() => null),
+      c
+        .readContract({ address: safe, abi: safeAbi, functionName: 'getModulesPaginated', args: ['0x0000000000000000000000000000000000000001', 50n] })
+        .then((r) => r[0].map((m) => m.toLowerCase() as Address))
+        .catch(() => [] as Address[]),
     ]);
     return {
       nonce: Number(nonce),
       owners: owners.map((o) => o.toLowerCase() as Address),
       threshold: Number(threshold),
+      version,
+      modules,
       guard: cfg
         ? {
             installed: `0x${(slot ?? '0x').slice(-40).padStart(40, '0')}` as Address,

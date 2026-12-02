@@ -207,6 +207,7 @@ function txCard(t: any, s: any) {
   else if (s.nonce !== null && t.nonce > s.nonce) [stamp, cls] = ['QUEUED', 'muted'];
   else if (v?.decision === 'sign') [stamp, cls] = [s.enforcing ? 'CO-SIGNED' : 'WOULD CO-SIGN', 'good'];
   else if (v?.decision === 'hold') [stamp, cls] = ['HELD', 'warn'];
+  else if (v?.decision === 'refuse' && v.reasons.every((x: any) => x.level !== 'refuse' || x.rule === 'facts')) [stamp, cls] = ['CHECKING', 'warn'];
   else if (v?.decision === 'refuse') [stamp, cls] = [s.enforcing ? 'REFUSED' : 'WOULD REFUSE', 'bad'];
 
   const effects: any[] = r?.effects ?? [];
