@@ -76,7 +76,8 @@ function header() {
   return el(
     'header',
     { class: 'bar' },
-    el('a', { class: 'brand', href: '#/' }, 'Lit ', el('b', {}, 'Cosigner')),
+    el('a', { class: 'brand', href: '/' }, 'Lit ', el('b', {}, 'Cosigner')),
+    (me.address || me.admin) && el('a', { class: 'small muted', href: '#/' }, 'Your Safes'),
     el('span', { class: 'spacer' }),
     me.address && el('span', { class: 'mono muted small' }, short(me.address)),
     me.address &&

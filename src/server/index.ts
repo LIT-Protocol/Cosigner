@@ -9,9 +9,11 @@ import { validatePolicy } from '../policy/validate.js';
 import { SafeService } from '../safe/sts.js';
 import { Auth, type Who } from './auth.js';
 import { connect, migrate } from './db.js';
+import { clientIp, RateLimit } from './limit.js';
 import { notify, validWebhook } from './notify.js';
 import { isEnforcing, Onchain } from './onchain.js';
 import { plan, type PlanKind } from './plans.js';
+import { findSafe, HISTORY_LIMIT, scanSafe, type ScanReport } from './scan.js';
 import { Worker, type SafeRow } from './worker.js';
 
 const env = process.env;
@@ -34,6 +36,12 @@ const worker = new Worker(db, sts, runner, chainView, {
   publicOrigin: origin.origin,
 });
 const MAX_SAFES_PER_OWNER = Number(env.MAX_SAFES_PER_OWNER ?? 5);
+/** Fresh exposure reports per day. Each costs one Safe Transaction Service request. */
+const SCAN_DAILY_LIMIT = Number(env.SCAN_DAILY_LIMIT ?? 300);
+const SCAN_CACHE_MINUTES = 60;
+const scanLimit = new RateLimit(12, 10 * 60_000);
+const leadLimit = new RateLimit(5, 60 * 60_000);
+const leadsWebhook = validWebhook(env.LEADS_WEBHOOK_URL) ? env.LEADS_WEBHOOK_URL : null;
 
 class HttpError extends Error {
   constructor(public status: number, message: string) {
@@ -136,7 +144,26 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     };
   }
 
+  // ---- public: exposure report and access requests
+  if (method === 'GET' && path === '/api/scan') return scan(req, url);
+  if (method === 'POST' && path === '/api/leads') return lead(req);
+
   if (!who) throw new HttpError(401, 'sign in first');
+
+  if (method === 'GET' && path === '/api/admin/leads') {
+    if (who.kind !== 'admin') throw new HttpError(404, 'not found');
+    return (await db.query('select * from leads order by id desc limit 500')).rows;
+  }
+  if (method === 'GET' && path === '/api/admin/scans') {
+    if (who.kind !== 'admin') throw new HttpError(404, 'not found');
+    return (
+      await db.query(
+        `select chain_id, address, count(*)::int as scans, max(created_at) as last_scanned,
+                (array_agg(report order by created_at desc))[1] -> 'funds' -> 'usd' as usd
+         from scans group by chain_id, address order by max(created_at) desc limit 500`,
+      )
+    ).rows;
+  }
 
   // ---- Safes
   if (method === 'GET' && path === '/api/safes') {
@@ -268,16 +295,79 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
   throw new HttpError(404, 'not found');
 }
 
+/** Accepts an address, Safe's `base:0x…` form, or a Safe{Wallet} link. */
+function parseSafeRef(raw: string): { address: Address; chainId: number | null } | null {
+  const m = raw.match(/(?:\b(eth|base|arb1):)?(0x[0-9a-fA-F]{40})(?![0-9a-fA-F])/);
+  if (!m) return null;
+  const byPrefix = m[1] ? Object.values(CHAINS).find((c) => c.safeSlug === m[1]) : undefined;
+  return { address: m[2]!.toLowerCase() as Address, chainId: byPrefix?.id ?? null };
+}
+
+async function scan(req: IncomingMessage, url: URL): Promise<ScanReport & { alsoOn: { id: number; name: string }[] }> {
+  const ref = parseSafeRef((url.searchParams.get('safe') ?? '').slice(0, 300));
+  if (!ref) throw new HttpError(400, 'paste a Safe address, like 0x… or base:0x…');
+  const asked = Number(url.searchParams.get('chainId')) || ref.chainId;
+  if (asked && !CHAINS[asked]) throw new HttpError(400, 'unsupported chain');
+  if (!scanLimit.take(clientIp(req))) throw new HttpError(429, 'that is a lot of reports. Try again in a few minutes.');
+
+  const on = await findSafe((id) => chainView.client(id), ref.address);
+  const chainId = asked && on.includes(asked) ? asked : !asked ? on[0] : undefined;
+  if (!chainId) {
+    const where = asked ? chain(asked).name : Object.values(CHAINS).map((c) => c.name).join(', ');
+    throw new HttpError(404, on.length ? `that Safe is on ${on.map((id) => chain(id).name).join(' and ')}, not ${where}` : `no Safe at that address on ${where}`);
+  }
+  const alsoOn = on.filter((id) => id !== chainId).map((id) => ({ id, name: chain(id).name }));
+
+  const cached = await db.query<{ report: ScanReport }>(
+    `select report from scans where chain_id = $1 and address = $2 and created_at > now() - interval '${SCAN_CACHE_MINUTES} minutes' order by created_at desc limit 1`,
+    [chainId, ref.address],
+  );
+  if (cached.rows[0]) return { ...cached.rows[0].report, alsoOn };
+
+  const today = await db.query(`select count(*)::int as n from scans where created_at > now() - interval '1 day'`);
+  const overQuota = today.rows[0].n >= SCAN_DAILY_LIMIT;
+  const report = await scanSafe(chainView.client(chainId), chainId, ref.address, guards[chainId] ?? null, () => {
+    // Over the daily budget, the report is still given, without the history section.
+    if (overQuota) throw new Error('history budget spent');
+    return sts.recentExecuted(chainId, ref.address, HISTORY_LIMIT);
+  });
+  if (!report) throw new HttpError(404, `no Safe at that address on ${chain(chainId).name}`);
+  await db.query('insert into scans (chain_id, address, report) values ($1, $2, $3)', [chainId, ref.address, JSON.stringify(report)]);
+  return { ...report, alsoOn };
+}
+
+async function lead(req: IncomingMessage): Promise<{ ok: true }> {
+  const b = await body(req);
+  const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+  const email = text(b.email, 200);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, 'that does not look like an email address');
+  if (!leadLimit.take(clientIp(req))) throw new HttpError(429, 'we already have your request. Thank you.');
+  const ref = parseSafeRef(text(b.safe, 300) ?? '');
+  const chainId = CHAINS[Number(b.chainId)] ? Number(b.chainId) : (ref?.chainId ?? null);
+  const plan = text(b.plan, 40);
+  const note = text(b.note, 1000);
+  await db.query('insert into leads (email, plan, chain_id, safe, note) values ($1, $2, $3, $4, $5)', [email, plan, chainId, ref?.address ?? null, note]);
+  if (leadsWebhook) {
+    void notify(leadsWebhook, [`*Cosigner access request*: ${email}`, plan && `Plan: ${plan}`, ref && `Safe: ${ref.address}${chainId ? ` (${chain(chainId).name})` : ''}`, note && `Note: ${note}`].filter(Boolean).join('\n'));
+  }
+  return { ok: true };
+}
+
 // ---- static files
 const webDir = new URL('../../dist/web/', import.meta.url);
 const STATIC: Record<string, string> = {
-  '/': 'index.html',
+  '/': 'home.html',
+  '/scan': 'scan.html',
+  '/pricing': 'pricing.html',
+  '/app': 'app.html',
   '/app.js': 'app.js',
+  '/site.js': 'site.js',
+  '/site.css': 'site.css',
   '/style.css': 'style.css',
   '/favicon.svg': 'favicon.svg',
 };
 const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
-const CSP = "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP = "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 function send(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -295,7 +385,7 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { ok: true, runner: runner.kind });
     }
     if (url.pathname.startsWith('/api/')) return send(res, 200, await api(req, res, url));
-    const file = STATIC[url.pathname];
+    const file = STATIC[url.pathname.length > 1 ? url.pathname.replace(/\/$/, '') : '/'];
     if (file && req.method === 'GET' && existsSync(new URL(file, webDir))) {
       res.writeHead(200, {
         'content-type': TYPES[file.split('.').pop()!]!,
