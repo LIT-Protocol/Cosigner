@@ -388,14 +388,16 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/api/')) return send(res, 200, await api(req, res, url));
     const file = STATIC[url.pathname.length > 1 ? url.pathname.replace(/\/$/, '') : '/'];
-    if (file && req.method === 'GET' && existsSync(new URL(file, webDir))) {
+    const head = req.method === 'HEAD';
+    if (file && (req.method === 'GET' || head) && existsSync(new URL(file, webDir))) {
       res.writeHead(200, {
         'content-type': TYPES[file.split('.').pop()!]!,
         'cache-control': 'no-cache',
         'content-security-policy': CSP,
         'x-frame-options': 'DENY',
       });
-      return res.end(readFileSync(new URL(file, webDir)));
+      // Uptime monitors and link previews ask with HEAD.
+      return res.end(head ? undefined : readFileSync(new URL(file, webDir)));
     }
     throw new HttpError(404, 'not found');
   } catch (e) {
