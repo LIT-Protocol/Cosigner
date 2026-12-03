@@ -29,6 +29,7 @@ const WETH = policy.tokens[2]!.address.toLowerCase();
 const erc20 = parseAbi([
   'function transfer(address to, uint256 amount)',
   'function approve(address spender, uint256 amount)',
+  'function increaseAllowance(address spender, uint256 amount)',
 ]);
 const safeAbi = parseAbi([
   'function addOwnerWithThreshold(address owner, uint256 threshold)',
@@ -73,6 +74,14 @@ const run = (t: SafeTx, f: Partial<Facts> = {}, p: Policy = policy) =>
 const rules = (v: ReturnType<typeof run>, level: string) => v.reasons.filter((r) => r.level === level).map((r) => r.rule);
 
 // ---------------------------------------------------------------- the six scenarios from the prototype
+
+test('allowance methods retain their spender and amount with trailing calldata', () => {
+  for (const functionName of ['approve', 'increaseAllowance'] as const) {
+    const data = encodeFunctionData({ abi: erc20, functionName, args: [DEEL, 1n] });
+    const effects = decodeEffects(tx({ to: USDC, data: `${data}00` }), { safe: SAFE });
+    assert.deepEqual(effects, [{ kind: 'erc20Approve', token: USDC.toLowerCase(), spender: DEEL, amount: 1n }]);
+  }
+});
 
 test('payroll to a listed vendor is signed', () => {
   const v = run(pay(DEEL, 42_000));
