@@ -1,6 +1,6 @@
 // Builds the Safe transactions an owner proposes to turn enforcement on, change the policy or
 // leave, in the format Safe{Wallet}'s Transaction Builder imports.
-import { encodeFunctionData, getAddress, zeroAddress } from 'viem';
+import { encodeFunctionData, getAddress, keccak256, toHex, zeroAddress } from 'viem';
 import type { Address, Hex } from '../policy/types.js';
 import { guardAbi, safeAbi } from './onchain.js';
 import type { SafeRow } from './worker.js';
@@ -57,15 +57,30 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
       ];
       break;
   }
-  return {
-    name,
-    steps,
-    transactionBuilder: {
-      version: '1.0',
-      chainId: String(safe.chain_id),
-      createdAt: Date.now(),
-      meta: { name, description: '', txBuilderVersion: '1.17.0', createdFromSafeAddress: getAddress(safe.address) },
-      transactions: steps.map((s) => ({ to: getAddress(s.to), value: '0', data: s.data, contractMethod: null, contractInputsValues: null })),
-    },
+  const file = {
+    version: '1.0',
+    chainId: String(safe.chain_id),
+    createdAt: Date.now(),
+    meta: { name, description: '', txBuilderVersion: '1.17.0', createdFromSafeAddress: getAddress(safe.address) },
+    transactions: steps.map((s) => ({ to: getAddress(s.to), value: '0', data: s.data, contractMethod: null, contractInputsValues: null })),
   };
+  return { name, steps, transactionBuilder: { ...file, meta: { ...file.meta, checksum: builderChecksum(file) } } };
+}
+
+/** Transaction Builder's own serialisation of a batch file: keys sorted, listed before their values. */
+function serialise(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(serialise).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const keys = Object.keys(value).sort();
+    return `{${JSON.stringify(keys)}${keys.map((k) => `${serialise((value as Record<string, unknown>)[k])},`).join('')}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+/**
+ * The checksum Transaction Builder expects in a batch file. Without it, Safe warns that the file
+ * "contains some changed properties", which is no way to start installing a security product.
+ */
+export function builderChecksum(file: { meta: Record<string, unknown> } & Record<string, unknown>): string {
+  return keccak256(toHex(serialise({ ...file, meta: { ...file.meta, name: null } })));
 }
