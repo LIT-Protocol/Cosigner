@@ -64,9 +64,19 @@ function renderReport(r: Report): HTMLElement {
   const tag: Record<string, [string, string]> = { high: ['HIGH', 'bad'], medium: ['MEDIUM', 'warn'], info: ['NOTE', 'muted'], good: ['GOOD', 'good'] };
   const link = `${location.origin}/scan?safe=${r.address}&chainId=${r.chainId}`;
   const copied = el('span', { class: 'small muted', role: 'status' });
-  const fits = h && h.largestOutflowUsd >= 1 ? roundUp(h.largestOutflowUsd) : null;
+  // Reports cached before the 24-hour figure existed carry only the largest single payment.
+  const busiest = h ? (h.largestDayUsd ?? h.largestOutflowUsd) : 0;
+  const fits = busiest >= 1 ? roundUp(busiest) : null;
   // Only worth suggesting when the limit would hold back most of the Safe.
   const limit = fits && fits < r.funds.usd / 2 ? fits : null;
+
+  const [major = 0, minor = 0] = (s.version?.match(/^(\d+)\.(\d+)/) ?? []).slice(1).map(Number);
+  const tooOld = !!s.version && (major < 1 || (major === 1 && minor < 3));
+  const before = tooOld
+    ? `Safe ${s.version} cannot use a guard, so this Safe would need upgrading to 1.3.0 or later first.`
+    : s.guard
+      ? 'A Safe holds one guard at a time, so Lit Cosigner would take the place of the guard installed now.'
+      : null;
 
   const fixes = s.cosigner
     ? null
@@ -74,6 +84,7 @@ function renderReport(r: Report): HTMLElement {
         'section',
         {},
         el('h3', {}, 'What Lit Cosigner would change'),
+        before ? el('p', { class: 'small muted' }, before) : null,
         el(
           'ul',
           { class: 'fix' },
