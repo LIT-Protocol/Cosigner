@@ -114,15 +114,27 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
 
   // ---- value leaving the Safe
   const priced = policy.rules.outflowLimit !== null || policy.rules.confirmAbove !== null;
-  let staticOut = 0;
+  const swapTargets = new Set<string>();
   for (const e of effects) {
+    if (e.kind === 'call' && allow.get(lc(e.to))?.role === 'swap') swapTargets.add(lc(e.to));
+  }
+  const isSwap = swapTargets.size > 0;
+  let transferOut = 0;
+  let approvalOut = 0;
+  let nativeOut = 0n;
+  let nativeSwapValue = 0n;
+  for (const e of effects) {
+    if (e.kind === 'call' && swapTargets.has(lc(e.to))) nativeSwapValue += e.value;
     if (e.kind === 'nativeTransfer') {
       const p = facts.prices.native;
       if (p === undefined) {
         if (priced) refuse('outflowLimit', `No price for ${policy.native.symbol}, so the amount cannot be checked.`);
-      } else staticOut += toUnits(e.amount, 18) * p;
+      } else nativeOut += e.amount;
     } else if (e.kind === 'erc20Transfer' || e.kind === 'erc20Approve') {
-      if (e.kind === 'erc20Approve' && allow.has(lc(e.spender))) continue;
+      if (e.kind === 'erc20Approve') {
+        const spender = lc(e.spender);
+        if (isSwap ? swapTargets.has(spender) : allow.has(spender)) continue;
+      }
       if (e.kind === 'erc20Approve' && e.amount === 0n) continue;
       const t = tokens.get(lc(e.token));
       const p = facts.prices[lc(e.token)];
@@ -133,10 +145,12 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
         continue;
       }
       if (e.kind === 'erc20Approve' && e.amount >= UNLIMITED) {
-        refuse('outflowLimit', `Unlimited ${t.symbol} approval for ${short(e.spender)}, which is not on your list.`);
+        refuse('outflowLimit', `Unlimited ${t.symbol} approval for ${short(e.spender)} exceeds the spending policy.`);
         continue;
       }
-      staticOut += toUnits(e.amount, t.decimals) * p;
+      const usd = toUnits(e.amount, t.decimals) * p;
+      if (e.kind === 'erc20Approve') approvalOut += usd;
+      else transferOut += usd;
     }
   }
 
@@ -155,9 +169,13 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
     if (!facts.sim.ok) refuse('simulation', 'The transaction would fail if executed now.');
   }
 
-  const swapCalls = effects.filter((e) => e.kind === 'call' && allow.get(lc(e.to))?.role === 'swap');
-  const isSwap = swapCalls.length > 0;
-  const outflowUsd = isSwap && facts.sim ? Math.max(0, simOut - simIn) : Math.max(staticOut, simOut);
+  // The decoder also emits a transfer for native value attached to a router call.
+  // All other explicit payments remain a floor on the simulated balance loss.
+  const nativePrice = facts.prices.native ?? 0;
+  const nativePayments = toUnits(nativeOut - nativeSwapValue, 18) * nativePrice;
+  const outflowUsd = isSwap && facts.sim
+    ? approvalOut + Math.max(0, transferOut + nativePayments, simOut - simIn)
+    : Math.max(transferOut + toUnits(nativeOut, 18) * nativePrice + approvalOut, simOut);
 
   if (isSwap && policy.rules.swapReturns) {
     const pct = policy.rules.swapReturns.minReturnPct;

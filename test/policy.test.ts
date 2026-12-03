@@ -138,6 +138,18 @@ test('a swap whose proceeds go elsewhere is refused', () => {
   assert.ok(good.outflowUsd < 1000, 'a fair swap is not counted as outflow');
 });
 
+test('swap accounting includes other approvals alongside the simulated loss', () => {
+  const swap = tx({ to: ROUTER, data: '0x12345678' });
+  const effects = decodeEffects(swap, { safe: SAFE });
+  const f = facts({ sim: { ok: true, deltas: { native: (-parseEther('1')).toString() } } });
+  for (const [spender, expected] of [[DEEL, 253_000], [STRANGER, 253_000], [ROUTER, 3_000]] as const) {
+    const v = evaluate(policy, swap, [...effects, { kind: 'erc20Approve', token: USDC, spender, amount: usdc(250_000) }], f);
+    assert.equal(v.outflowUsd, expected);
+    assert.equal(rules(v, 'refuse').includes('outflowLimit'), spender !== ROUTER);
+    assert.equal(rules(v, 'hold').includes('confirmAbove'), spender !== ROUTER);
+  }
+});
+
 test('the fourth vendor payment of the day trips the 24-hour limit', () => {
   const v = run(pay(DEEL, 60_000), { outflowUsdInWindow: 210_000 });
   assert.equal(v.decision, 'refuse');
