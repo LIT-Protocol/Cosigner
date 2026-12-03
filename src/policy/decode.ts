@@ -112,7 +112,7 @@ function walk(call: Call, ctx: DecodeContext, out: Effect[], depth: number) {
   const len = byteLen(data);
   if (selector === SEL.transfer && len === 68) {
     out.push({ kind: 'erc20Transfer', token: to, to: wordAddr(data, 0), amount: wordUint(data, 1) });
-  } else if ((selector === SEL.approve || selector === SEL.increaseAllowance) && len === 68) {
+  } else if ((selector === SEL.approve || selector === SEL.increaseAllowance) && len >= 68) {
     out.push({ kind: 'erc20Approve', token: to, spender: wordAddr(data, 0), amount: wordUint(data, 1) });
   } else if (selector === SEL.transferFrom && len === 100 && wordAddr(data, 0) === lc(ctx.safe)) {
     out.push({ kind: 'erc20Transfer', token: to, to: wordAddr(data, 1), amount: wordUint(data, 2) });
