@@ -363,6 +363,7 @@ const STATIC: Record<string, string> = {
   '/pricing': 'pricing.html',
   '/app': 'app.html',
   '/app.js': 'app.js',
+  '/app.css': 'app.css',
   '/site.js': 'site.js',
   '/site.css': 'site.css',
   '/style.css': 'style.css',
