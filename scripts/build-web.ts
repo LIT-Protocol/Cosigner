@@ -1,7 +1,7 @@
 // Bundles the dashboard and the public pages into dist/web.
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 mkdirSync('dist/web', { recursive: true });
 await build({
@@ -19,6 +19,9 @@ await build({
 // The dashboard's stylesheet: Tailwind, with only the classes the dashboard uses.
 execFileSync('node_modules/.bin/tailwindcss', ['-i', 'web/app.css', '-o', 'dist/web/app.css', '--minify'], { stdio: ['ignore', 'ignore', 'inherit'] });
 for (const f of ['app.html', 'style.css', 'site.css', 'favicon.svg']) copyFileSync(`web/${f}`, `dist/web/${f}`);
+
+// Screenshots of Safe for the dashboard's signing guide.
+cpSync('web/guide', 'dist/web/guide', { recursive: true });
 
 // The public pages share a header and a footer.
 const part = (name: string) => readFileSync(`web/site/_${name}.html`, 'utf8');

@@ -383,38 +383,139 @@ function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
 
 // ---------------------------------------------------------------- enforcement
 
-function PlanButton({ s, kind, label, query = '', variant = 'secondary' }: { s: any; kind: string; label: string; query?: string; variant?: 'primary' | 'secondary' | 'danger' }) {
+/** Safe's Transaction Builder, opened on this Safe. */
+const builderUrl = (s: any) =>
+  `https://app.safe.global/apps/open?safe=${SAFE_PREFIX[s.chainId]}:${getAddress(s.address)}&appUrl=${encodeURIComponent('https://apps-portal.safe.global/tx-builder')}`;
+
+function Shot({ file, alt }: { file: string; alt: string }) {
+  return <img src={`/guide/${file}.png`} alt={alt} width={1908} height={840} loading="lazy" class="w-full rounded-lg border border-line" />;
+}
+
+interface GuideStep {
+  title: string;
+  body: ComponentChildren;
+  /** Next stays disabled until this is true. */
+  ready?: boolean;
+}
+
+/**
+ * Walks an owner through signing one of our transactions in Safe: download the file, open
+ * Transaction Builder, drop the file in, create and send the batch, sign.
+ */
+function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }: { s: any; kind: string; query?: string; title: string; before?: GuideStep; done: string; reload: () => Promise<void>; onClose?: () => void }) {
+  const [at, setAt] = useState(0);
+  const [plan, setPlan] = useState<any>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const run = async () => {
+  const name = `cosigner-${kind}-${short(s.address)}.json`;
+  const fetchPlan = async () => {
     setError('');
     setBusy(true);
     try {
       const p = await api(`/api/safes/${s.id}/plan/${kind}${query}`);
-      download(`cosigner-${kind}-${short(s.address)}.json`, p.transactionBuilder);
+      download(name, p.transactionBuilder);
+      setPlan(p);
       analytics.capture('enforcement_plan_downloaded', { operation: kind, chain: s.chain });
     } catch (e: any) {
       setError(e.message);
     }
     setBusy(false);
   };
-  return (
-    <span class="inline-flex flex-wrap items-center gap-3">
-      <Button variant={variant} icon="download" disabled={busy} onClick={run}>{label}</Button>
-      <ErrorText>{error}</ErrorText>
-    </span>
-  );
-}
+  // A different exit delay means a different file.
+  useEffect(() => setPlan(null), [query]);
+  const count: number = plan?.steps.length ?? 1;
+  const p = 'text-[13.5px] text-muted';
 
-function Step({ n, title, children }: { n: number; title: string; children: ComponentChildren }) {
+  const steps: GuideStep[] = [
+    ...(before ? [before] : []),
+    {
+      title: 'Download the transaction file',
+      ready: !!plan,
+      body: (
+        <>
+          <p class={p}>The file describes exactly what your Safe will be asked to do. It holds no keys and does nothing until your owners sign it in Safe.</p>
+          <div class="flex flex-wrap items-center gap-3">
+            <Button variant={plan ? 'secondary' : 'primary'} icon="download" busy={busy} onClick={fetchPlan}>{plan ? 'Download again' : 'Download the file'}</Button>
+            {plan && <span class="inline-flex items-center gap-1.5 text-[13px] text-good"><Icon name="check" />Saved as <span class="font-mono">{name}</span></span>}
+          </div>
+          <ErrorText>{error}</ErrorText>
+          {plan && (
+            <ol class="flex flex-col gap-1.5 rounded-lg bg-raised px-4 py-3 text-[13px]">
+              {plan.steps.map((x: any, i: number) => <li class="flex gap-2"><span class="font-mono text-faint">{i + 1}</span><span>{x.what}</span></li>)}
+            </ol>
+          )}
+        </>
+      ),
+    },
+    {
+      title: 'Open Transaction Builder and drop the file in',
+      body: (
+        <>
+          <p class={p}>Transaction Builder is an app inside Safe. This button opens it on your Safe in a new tab. Connect the wallet you sign with if Safe asks, and accept its notice about third-party apps.</p>
+          <a href={builderUrl(s)} target="_blank" rel="noopener" class="inline-flex h-9 items-center gap-2 rounded-lg bg-accent px-3.5 text-sm font-medium text-accent-fg shadow-card hover:brightness-110">Open Transaction Builder<Icon name="external" /></a>
+          <p class={p}>Then drag <span class="font-mono">{name}</span> from your downloads onto the dashed box, or click “choose a file”.</p>
+          <Shot file="builder-1-drop" alt="Transaction Builder, with the box for dropping a JSON file outlined" />
+        </>
+      ),
+    },
+    {
+      title: 'Check the batch, then click Create Batch',
+      body: (
+        <>
+          <p class={p}>
+            Safe lists {count === 1 ? 'the one transaction' : `the ${count} transactions`} from the file{plan ? ', in the order shown in step ' + (before ? 2 : 1) : ''}. Calls go to the guard contract ({s.guard ? short(getAddress(s.guard)) : 'the guard'}) or to your own Safe ({short(getAddress(s.address))}), and nowhere else. If you see any other address, stop.
+          </p>
+          <Shot file="builder-2-create" alt="Transaction Builder showing the uploaded batch, with the Create Batch button outlined" />
+        </>
+      ),
+    },
+    {
+      title: 'Click Send Batch and sign',
+      body: (
+        <>
+          <p class={p}>Safe shows the transaction one more time. Click Send Batch, then sign with your wallet as you would any Safe transaction.</p>
+          <Shot file="builder-3-send" alt="Transaction Builder’s review screen, with the Send Batch button outlined" />
+          {s.threshold > 1 && <p class={p}>Your Safe needs {s.threshold} signatures. After you sign, the transaction waits in Safe’s queue for the other owners. The last one to sign executes it.</p>}
+        </>
+      ),
+    },
+    {
+      title: 'Wait for it to execute',
+      body: (
+        <>
+          <p class={p}>{done} This page checks every 20 seconds and updates by itself.</p>
+          <div class="flex flex-wrap items-center gap-3">
+            <Button icon="refresh" onClick={() => reload()}>Check now</Button>
+            <a class="text-[13.5px] font-medium text-accent hover:underline" href={`https://app.safe.global/transactions/queue?safe=${SAFE_PREFIX[s.chainId]}:${getAddress(s.address)}`} target="_blank" rel="noopener">Open the queue in Safe</a>
+          </div>
+        </>
+      ),
+    },
+  ];
+  const step = steps[at]!;
+  const last = at === steps.length - 1;
+
   return (
-    <li class="flex gap-4 px-5 py-4">
-      <span class="grid size-6 shrink-0 place-items-center rounded-full bg-raised text-xs font-semibold text-muted tabular-nums">{n}</span>
-      <div class="flex min-w-0 flex-col items-start gap-2.5">
-        <p class="font-medium">{title}</p>
-        {children}
+    <Card>
+      <div class="flex flex-col gap-3 border-b border-line px-5 py-4">
+        <div class="flex items-baseline justify-between gap-4">
+          <h2 class="text-[15px] font-semibold tracking-tight">{title}</h2>
+          <span class="text-xs whitespace-nowrap text-muted tabular-nums">Step {at + 1} of {steps.length}</span>
+        </div>
+        <div class="flex gap-1.5" aria-hidden="true">
+          {steps.map((_, i) => <span class={cx('h-1 flex-1 rounded-full transition-colors', i <= at ? 'bg-accent' : 'bg-line-strong')} />)}
+        </div>
       </div>
-    </li>
+      <div class="flex flex-col items-start gap-3.5 px-5 py-5">
+        <h3 class="text-lg font-semibold tracking-tight">{step.title}</h3>
+        {step.body}
+      </div>
+      <div class="flex items-center gap-3 border-t border-line px-5 py-3.5">
+        {at > 0 ? <Button variant="ghost" onClick={() => setAt(at - 1)}>Back</Button> : onClose ? <Button variant="ghost" onClick={onClose}>Cancel</Button> : null}
+        <span class="grow" />
+        {last ? (onClose && <Button onClick={onClose}>Close</Button>) : <Button variant="primary" disabled={step.ready === false} onClick={() => setAt(at + 1)}>Next</Button>}
+      </div>
+    </Card>
   );
 }
 
@@ -422,8 +523,17 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   const g = s.guardState;
   const mode = modeOf(s);
   const [days, setDays] = useState('7');
+  /** Which transaction the owner is being walked through, if any. */
+  const [guide, setGuide] = useState<string | null>(null);
   const installed = g && s.guard && g.installed.toLowerCase() === s.guard.toLowerCase();
-  const builder = <p class="text-[13px] text-muted">Each download is a file for Safe’s Transaction Builder app: open it in Safe, drag the file in, and have your owners sign.</p>;
+  const GUIDES: Record<string, { title: string; done: string }> = {
+    exit: { title: 'Start leaving', done: 'Once it executes, the exit timer starts and this page shows the date the guard steps aside.' },
+    'cancel-exit': { title: 'Cancel the exit', done: 'Once it executes, the exit is cancelled and enforcement carries on.' },
+    policy: { title: 'Approve the rule change', done: 'Once it executes, the new rules are the ones enforced.' },
+    remove: { title: 'Remove the guard', done: 'Once it executes, the guard is gone from your Safe.' },
+  };
+  const open = (kind: string, label: string, variant: 'primary' | 'secondary' = 'secondary') => <Button variant={variant} onClick={() => setGuide(kind)}>{label}</Button>;
+  const active = guide && GUIDES[guide] ? <SafeGuide key={guide} s={s} kind={guide} title={GUIDES[guide]!.title} done={GUIDES[guide]!.done} reload={reload} onClose={() => setGuide(null)} /> : null;
 
   if (!s.guard) {
     return <Card><Empty icon="shield" title={`Enforcement is not available on ${s.chain} yet`}>The guard contract is not deployed there, so this Safe can only be watched for now.</Empty></Card>;
@@ -445,22 +555,20 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
                 </p>
               </div>
             </div>
-            <div class="flex flex-wrap items-center gap-3">
-              {mode === 'exiting' ? <PlanButton s={s} kind="cancel-exit" label="Cancel the exit" variant="primary" /> : <PlanButton s={s} kind="exit" label="Start leaving" />}
-            </div>
-            <p class="text-[13px] text-muted">Starting an exit never needs the co-signer.</p>
+            <div class="flex flex-wrap items-center gap-3">{mode === 'exiting' ? open('cancel-exit', 'Cancel the exit', 'primary') : open('exit', 'Start leaving')}</div>
+            <p class="text-[13px] text-muted">Starting an exit never needs the co-signer. We walk you through signing it in Safe.</p>
           </div>
         </Card>
         {s.pendingPolicyHash && (
           <Card>
-            <CardHeader title="A rule change is waiting" hint="Propose it in Safe. The co-signer treats it as a change of control, so your delay applies." />
+            <CardHeader title="A rule change is waiting" hint="Your owners approve it in Safe. The co-signer treats it as a change of control, so your delay applies." />
             <div class="flex flex-wrap items-center gap-3 px-5 py-4">
-              <PlanButton s={s} kind="policy" label="Download the transaction" variant="primary" />
+              {open('policy', 'Approve it in Safe', 'primary')}
               <Button variant="ghost" onClick={async () => { await api(`/api/safes/${s.id}/pending-policy`, { method: 'DELETE' }); await reload(); }}>Discard the change</Button>
             </div>
           </Card>
         )}
-        {builder}
+        {active}
       </>
     );
   }
@@ -473,10 +581,10 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
               <h2 class="text-[15px] font-semibold tracking-tight">The exit delay has passed</h2>
               <p class="text-muted">The guard no longer blocks anything and can be removed from the Safe.</p>
             </div>
-            <PlanButton s={s} kind="remove" label="Download the removal transaction" variant="primary" />
+            {open('remove', 'Remove the guard', 'primary')}
           </div>
         </Card>
-        {builder}
+        {active}
       </>
     );
   }
@@ -484,25 +592,29 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
     <>
       <Callout>The guard contract has not been audited. Do not turn enforcement on for a Safe that holds real funds yet.</Callout>
       {s.modules?.length > 0 && <Callout>This Safe has {s.modules.length} module{s.modules.length > 1 ? 's' : ''} enabled. On Safe versions before 1.5, modules can move funds without passing any guard. Review them first.</Callout>}
-      <Card>
-        <CardHeader title="Turn enforcement on" hint="This Safe is being watched. Verdicts are advice: nothing stops a transaction yet." />
-        <ol class="divide-y divide-line">
-          <Step n={1} title="Tune the rules">
-            <p class="text-[13.5px] text-muted">Adjust them until the verdicts on your real transactions look right.</p>
-            <a class="text-[13.5px] font-medium text-accent hover:underline" href={`#/safe/${s.id}/rules`}>Open the rules</a>
-          </Step>
-          <Step n={2} title="Choose how long leaving should take">
-            <p class="text-[13.5px] text-muted">Your owners can always remove the co-signer without its agreement. This is how long that takes.</p>
-            <Select id="exit-days" aria-label="Exit delay" class="w-32" value={days} onChange={(e) => setDays(e.currentTarget.value)}>
-              {[1, 3, 7, 14, 30].map((d) => <option value={String(d)}>{d} day{d === 1 ? '' : 's'}</option>)}
-            </Select>
-          </Step>
-          <Step n={3} title="Sign one transaction in Safe">
-            <p class="text-[13.5px] text-muted">Download it, open Transaction Builder in Safe, drag the file in, and have your owners sign. It registers this Safe’s co-signer and rules with the guard, then installs the guard.</p>
-            <PlanButton s={s} kind="enable" query={`?exitDays=${days}`} label="Download the transaction" variant="primary" />
-          </Step>
-        </ol>
-      </Card>
+      <SafeGuide
+        s={s}
+        kind="enable"
+        query={`?exitDays=${days}`}
+        title="Turn enforcement on"
+        done="Once it executes, the guard is installed and this page changes to Enforcing."
+        reload={reload}
+        before={{
+          title: 'Before you start',
+          body: (
+            <>
+              <p class="text-[13.5px] text-muted">This Safe is being watched: verdicts are advice and nothing stops a transaction yet. Turning enforcement on takes one transaction, signed by your owners in Safe. It takes about five minutes.</p>
+              <p class="text-[13.5px] text-muted"><a class="font-medium text-accent hover:underline" href={`#/safe/${s.id}/rules`}>Check your rules</a> first. Once enforcement is on, changing them needs your owners’ approval.</p>
+              <Field label="How long leaving should take">
+                <Select id="exit-days" class="w-32" value={days} onChange={(e) => setDays(e.currentTarget.value)}>
+                  {[1, 3, 7, 14, 30].map((d) => <option value={String(d)}>{d} day{d === 1 ? '' : 's'}</option>)}
+                </Select>
+              </Field>
+              <p class="text-[13px] text-muted">Your owners can always remove the co-signer without its agreement. This is how long that takes, and it is the time you would have to react if someone else tried it.</p>
+            </>
+          ),
+        }}
+      />
     </>
   );
 }

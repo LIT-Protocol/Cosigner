@@ -364,12 +364,15 @@ const STATIC: Record<string, string> = {
   '/app': 'app.html',
   '/app.js': 'app.js',
   '/app.css': 'app.css',
+  '/guide/builder-1-drop.png': 'guide/builder-1-drop.png',
+  '/guide/builder-2-create.png': 'guide/builder-2-create.png',
+  '/guide/builder-3-send.png': 'guide/builder-3-send.png',
   '/site.js': 'site.js',
   '/site.css': 'site.css',
   '/style.css': 'style.css',
   '/favicon.svg': 'favicon.svg',
 };
-const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
+const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml', png: 'image/png' };
 const CSP = "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://us.i.posthog.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 function send(res: ServerResponse, status: number, value: unknown) {
