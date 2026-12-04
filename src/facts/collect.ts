@@ -2,7 +2,7 @@ import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, keccak256
 import { network } from './networks.js';
 import { SIM_HELPER_CODE } from '../generated/contracts.js';
 import { decodeEffects } from '../policy/decode.js';
-import { declaredOutflow, outflowOf } from '../policy/evaluate.js';
+import { declaredOutflow, outflowOf, toUnits } from '../policy/evaluate.js';
 import type { Address, Effect, Facts, Hex, Policy, SafeTx } from '../policy/types.js';
 import { safeTxHash } from '../safe/hash.js';
 import { commonBlock, quorumBatch, type Provider, type RpcCall } from './rpc.js';
@@ -18,8 +18,13 @@ const EXECUTION_SUCCESS_TOPIC = '0x442e715f626346e8c54381002da614f62bee8d2738653
 const EXECUTION_FAILURE_TOPIC = '0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23';
 /** SafeReceived(address indexed sender, uint256 value): the Safe's own record of native value arriving. */
 const SAFE_RECEIVED_TOPIC = '0x3d0ce9bfc3ed7d6862dbb28b2dea94561fe714a1b4d019aa8af39730d1ad7c3d';
-/** Most receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
+/** Most history receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
 const MAX_RECEIPTS = 40;
+/** Extra receipt budget reserved for prior-payment evidence so history cannot starve it. */
+const MAX_PRIOR_RECEIPTS = 10;
+const WORD_HEX = /^0x[0-9a-f]{64}$/;
+const normHex = (v: unknown) => (typeof v === 'string' ? v.toLowerCase() : v);
+const slotAddr = (word: string) => `0x${word.replace(/^0x/i, '').toLowerCase().padStart(64, '0').slice(-40)}` as Address;
 /** A price older than this is treated as missing. Chainlink stablecoin feeds beat once a day. */
 const MAX_PRICE_AGE = 26 * 3600;
 
@@ -133,15 +138,16 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const ethCall = (to: Address, data: Hex, overrides?: unknown): RpcCall => ({
     method: 'eth_call',
     params: overrides ? [{ to, data }, at, overrides] : [{ to, data }, at],
+    normalize: normHex,
   });
 
   const iBlock = add({
     method: 'eth_getBlockByNumber',
     params: [at, false],
-    normalize: (b) => ({ hash: b?.hash, timestamp: b?.timestamp }),
+    normalize: (b) => ({ hash: normHex(b?.hash), timestamp: normHex(b?.timestamp) }),
   });
   const iNonce = add(ethCall(safe, NONCE_SELECTOR));
-  const iGuardSlot = add({ method: 'eth_getStorageAt', params: [safe, GUARD_SLOT, at] });
+  const iGuardSlot = add({ method: 'eth_getStorageAt', params: [safe, GUARD_SLOT, at], normalize: normHex });
   const iGuardCfg = input.guard
     ? add(ethCall(lc(input.guard) as Address, (GUARD_CONFIG_SELECTOR + pad(safe).slice(2)) as Hex))
     : -1;
@@ -204,13 +210,14 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const iNonceThen = add({
     method: 'eth_call',
     params: [{ to: safe, data: NONCE_SELECTOR }, toHex(startBlock)],
+    normalize: normHex,
   });
 
   const safeTopic = pad(lc(safe) as Hex);
   const receiptIndex = new Map<string, number>();
-  const wantReceipt = (hash: Hex) => {
+  const wantReceipt = (hash: Hex, cap: number) => {
     const k = lc(hash);
-    if (receiptIndex.has(k) || receiptIndex.size >= MAX_RECEIPTS) return;
+    if (receiptIndex.has(k) || receiptIndex.size >= cap) return;
     receiptIndex.set(
       k,
       add({
@@ -218,14 +225,20 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
         params: [hash],
         normalize: (rc) =>
           rc && {
-            status: rc.status,
-            blockNumber: rc.blockNumber,
-            logs: (rc.logs ?? []).map((l: any) => ({ address: lc(l.address), topics: l.topics, data: l.data })),
+            status: normHex(rc.status),
+            blockNumber: normHex(rc.blockNumber),
+            logs: (rc.logs ?? []).map((l: any) => ({
+              address: lc(String(l.address ?? '')),
+              topics: (l.topics ?? []).map((t: any) => lc(String(t ?? ''))),
+              data: lc(String(l.data ?? '0x')),
+            })),
           },
       }),
     );
   };
-  for (const h of input.history) wantReceipt(h.executionTxHash);
+  // Prioritize the newest nonces first so stale history cannot crowd out transactions inside the window.
+  const sortedHistory = [...input.history].sort((a, b) => (b.tx.nonce > a.tx.nonce ? 1 : b.tx.nonce < a.tx.nonce ? -1 : 0));
+  for (const h of sortedHistory) wantReceipt(h.executionTxHash, MAX_RECEIPTS);
 
   // Has the Safe paid these addresses before?
   const allow = new Set(policy.allowlist.map((a) => lc(a.address)));
@@ -242,7 +255,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     if (who && !allow.has(lc(who))) candidates.add(lc(who));
   }
   const priorPayments = input.priorPayments.filter((p) => candidates.has(lc(p.recipient)));
-  for (const p of priorPayments) wantReceipt(p.txHash);
+  for (const p of priorPayments) wantReceipt(p.txHash, MAX_RECEIPTS + MAX_PRIOR_RECEIPTS);
 
   const r = await quorumBatch(fetchFn, providers, calls, min);
 
@@ -251,7 +264,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const nonce = BigInt(r[iNonce] as string);
 
   const guard: GuardState = {
-    installed: `0x${(r[iGuardSlot] as string).slice(26)}` as Address,
+    installed: slotAddr(r[iGuardSlot] as string),
     cosigner: '0x0000000000000000000000000000000000000000',
     exitDelay: 0,
     disableAt: 0,
@@ -285,9 +298,12 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
         r[p.iRound] as Hex,
       );
       const decimals = Number(BigInt(r[p.iDecimals] as string));
+      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) throw new Error('bad decimals');
       if (answer <= 0n) throw new Error('non-positive answer');
-      if (now - Number(updatedAt) > MAX_PRICE_AGE) throw new Error('stale');
-      prices[p.key] = Number(answer) / 10 ** decimals;
+      if (updatedAt === 0n || now - Number(updatedAt) > MAX_PRICE_AGE) throw new Error('stale');
+      const val = toUnits(answer, decimals);
+      if (!Number.isFinite(val) || val <= 0) throw new Error('unusable answer');
+      prices[p.key] = val;
     } catch (e) {
       problems.push(`No usable price from feed ${p.feed} (${(e as Error).message}).`);
     }
@@ -324,7 +340,12 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   };
   const transfers = (rc: NonNullable<ReturnType<typeof receipt>>, side: 1 | 2) =>
     rc.logs.filter(
-      (l) => tokenInfo.has(l.address) && l.topics.length === 3 && l.topics[0] === TRANSFER_TOPIC && l.topics[side] === safeTopic,
+      (l) =>
+        tokenInfo.has(l.address) &&
+        l.topics.length === 3 &&
+        l.topics[0] === TRANSFER_TOPIC &&
+        l.topics[side] === safeTopic &&
+        WORD_HEX.test(l.data),
     );
   const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) => transfers(rc, 1);
   /** USD of the policy's tokens a receipt shows leaving the Safe (side 1) or arriving (side 2). */
@@ -332,7 +353,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     let usd = 0;
     for (const l of transfers(rc, side)) {
       const p = prices[l.address];
-      if (p !== undefined) usd += (Number(BigInt(l.data)) / 10 ** tokenInfo.get(l.address)!.decimals) * p;
+      if (p !== undefined) usd += toUnits(BigInt(l.data), tokenInfo.get(l.address)!.decimals) * p;
     }
     return usd;
   };
@@ -340,9 +361,9 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const nativeInUsd = (rc: NonNullable<ReturnType<typeof receipt>>) => {
     let wei = 0n;
     for (const l of rc.logs) {
-      if (l.address === lc(safe) && l.topics[0] === SAFE_RECEIVED_TOPIC && l.data.length === 66) wei += BigInt(l.data);
+      if (l.address === lc(safe) && l.topics[0] === SAFE_RECEIVED_TOPIC && WORD_HEX.test(l.data)) wei += BigInt(l.data);
     }
-    return prices.native === undefined ? 0 : (Number(wei) / 1e18) * prices.native;
+    return prices.native === undefined ? 0 : toUnits(wei, 18) * prices.native;
   };
 
   // Outflow in the window: every transaction the Safe executed since the window opened.
@@ -350,47 +371,58 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const rawThen = r[iNonceThen] as string;
   const nonceThen = rawThen && rawThen.length > 2 ? BigInt(rawThen) : 0n;
   if (policy.rules.outflowLimit) {
-    const byNonce = new Map(input.history.map((h) => [h.tx.nonce, h]));
-    const counted = new Set<string>();
-    for (let n = nonceThen; n < nonce; n++) {
-      const h = byNonce.get(n);
-      const rc = h && receipt(h.executionTxHash);
-      const ok = h && rc ? executedIn(rc).get(lc(safeTxHash(chainId, safe, h.tx))) : undefined;
-      if (!h || !rc || ok === undefined) {
-        problems.push(`The Safe's transaction at nonce ${n} could not be confirmed, so recent outflow is unknown.`);
-        continue;
+    if (nonce > nonceThen && nonce - nonceThen > BigInt(MAX_RECEIPTS)) {
+      problems.push(
+        `The Safe executed ${nonce - nonceThen} transactions in the window (limit ${MAX_RECEIPTS}), so recent outflow cannot be confirmed.`,
+      );
+    } else {
+      const byNonce = new Map(input.history.map((h) => [h.tx.nonce, h]));
+      const counted = new Set<string>();
+      for (let n = nonceThen; n < nonce; n++) {
+        const h = byNonce.get(n);
+        const rc = h && receipt(h.executionTxHash);
+        const ok = h && rc ? executedIn(rc).get(lc(safeTxHash(chainId, safe, h.tx))) : undefined;
+        if (!h || !rc || ok === undefined) {
+          problems.push(`The Safe's transaction at nonce ${n} could not be confirmed, so recent outflow is unknown.`);
+          continue;
+        }
+        if (!ok) continue; // executed and failed: nothing moved
+        // Counted by the same sum as the transaction being judged, with the receipt standing in
+        // for the simulation. So an allowance granted earlier in the window still counts against
+        // the limit, and a swap counts for what it put at risk, not for everything that passed
+        // through it. Only a swap is set against what arrived: a deposit that happens to land in
+        // the same transaction never erases a payment.
+        const declared = declaredOutflow(policy, decodeEffects(h.tx, { safe, guard: input.guard }), prices);
+        const nativePrice = prices.native ?? 0;
+        const nativeOutUsd = toUnits(declared.nativeWei, 18) * nativePrice;
+        // One on-chain transaction can execute several of the Safe's. Its logs are counted once.
+        const first = !counted.has(lc(h.executionTxHash));
+        counted.add(lc(h.executionTxHash));
+        const seen = first
+          ? { out: tokenUsd(rc, 1) + nativeOutUsd, in: tokenUsd(rc, 2) + nativeInUsd(rc) }
+          : { out: nativeOutUsd, in: 0 };
+        outflowUsdInWindow += outflowOf(policy, declared, nativePrice, seen);
       }
-      if (!ok) continue; // executed and failed: nothing moved
-      // Counted by the same sum as the transaction being judged, with the receipt standing in for
-      // the simulation. So an allowance granted earlier in the window still counts against the
-      // limit, and a swap counts for what it lost, not for everything that passed through it.
-      const declared = declaredOutflow(policy, decodeEffects(h.tx, { safe, guard: input.guard }), prices);
-      const nativePrice = prices.native ?? 0;
-      const nativeOutUsd = (Number(declared.nativeWei) / 1e18) * nativePrice;
-      // One on-chain transaction can execute several of the Safe's. Its logs are counted once.
-      const first = !counted.has(lc(h.executionTxHash));
-      counted.add(lc(h.executionTxHash));
-      const seen = first
-        ? { out: tokenUsd(rc, 1) + nativeOutUsd, in: tokenUsd(rc, 2) + nativeInUsd(rc) }
-        : { out: nativeOutUsd, in: 0 };
-      outflowUsdInWindow += outflowOf(policy, declared, nativePrice, seen);
     }
   }
 
-  // Known recipients: each claim needs a receipt showing the Safe paying that address.
+  // Known recipients: each claim needs a receipt showing the Safe itself executed a transaction
+  // that actually paid a non-zero amount to that address.
+  const hasSafeExecution = (rc: NonNullable<ReturnType<typeof receipt>>) =>
+    rc.logs.some((l) => l.address === safe && l.topics[0] === EXECUTION_SUCCESS_TOPIC);
   const known = new Set<string>();
   for (const p of priorPayments) {
     const rc = receipt(p.txHash);
     if (!rc) continue;
     const who = lc(p.recipient);
-    // A payment is tokens actually moving, in a transaction the Safe itself executed. Anyone can
-    // make a token log a zero-value transfer from the Safe to an address of their choosing.
-    const executed = [...executedIn(rc).values()].some(Boolean);
-    if (executed && paidTo(rc).some((l) => `0x${l.topics[2]!.slice(26)}` === who && BigInt(l.data) > 0n)) {
+    if (
+      hasSafeExecution(rc) &&
+      paidTo(rc).some((l) => BigInt(l.data) > 0n && `0x${l.topics[2]!.slice(26)}` === who)
+    ) {
       known.add(who);
     } else if (p.tx && executedIn(rc).get(lc(safeTxHash(chainId, safe, p.tx))) === true) {
       const paid = decodeEffects(p.tx, { safe, guard: input.guard }).some(
-        (e) => e.kind === 'nativeTransfer' && lc(e.to) === who,
+        (e) => e.kind === 'nativeTransfer' && e.amount > 0n && lc(e.to) === who,
       );
       if (paid) known.add(who);
     }

@@ -32,25 +32,39 @@ export function txToJson(tx: SafeTx): SafeTxJson {
   };
 }
 
+const MAX_UINT256 = (1n << 256n) - 1n;
+
+function checkAddress(v: unknown, name: string): Address {
+  if (typeof v !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(v)) throw new Error(`${name} is not an address`);
+  return v.toLowerCase() as Address;
+}
+
+function checkUint256(v: unknown, name: string): bigint {
+  if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'bigint') throw new Error(`${name} is not an integer`);
+  const n = BigInt(v);
+  if (n < 0n || n > MAX_UINT256) throw new Error(`${name} out of uint256 range`);
+  return n;
+}
+
+function checkHex(v: unknown): Hex {
+  const s = v === '' || v === null || v === undefined ? '0x' : v;
+  if (typeof s !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(s)) throw new Error('data is not valid hex');
+  return s.toLowerCase() as Hex;
+}
+
 export function txFromJson(j: SafeTxJson): SafeTx {
   const op = Number(j.operation);
   if (op !== 0 && op !== 1) throw new Error('operation must be 0 or 1');
-  const data = j.data || '0x';
-  // Whole bytes only. Anything else has no one reading as call data.
-  if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) throw new Error('data is not hex bytes');
-  for (const a of [j.to, j.gasToken, j.refundReceiver]) {
-    if (!/^0x[0-9a-fA-F]{40}$/.test(a)) throw new Error('not an address');
-  }
   return {
-    to: j.to.toLowerCase() as Address,
-    value: BigInt(j.value),
-    data: data as Hex,
+    to: checkAddress(j.to, 'to'),
+    value: checkUint256(j.value, 'value'),
+    data: checkHex(j.data),
     operation: op,
-    safeTxGas: BigInt(j.safeTxGas),
-    baseGas: BigInt(j.baseGas),
-    gasPrice: BigInt(j.gasPrice),
-    gasToken: j.gasToken.toLowerCase() as Address,
-    refundReceiver: j.refundReceiver.toLowerCase() as Address,
-    nonce: BigInt(j.nonce),
+    safeTxGas: checkUint256(j.safeTxGas, 'safeTxGas'),
+    baseGas: checkUint256(j.baseGas, 'baseGas'),
+    gasPrice: checkUint256(j.gasPrice, 'gasPrice'),
+    gasToken: checkAddress(j.gasToken, 'gasToken'),
+    refundReceiver: checkAddress(j.refundReceiver, 'refundReceiver'),
+    nonce: checkUint256(j.nonce, 'nonce'),
   };
 }

@@ -12,7 +12,7 @@ export function formatUsd(n: number): string {
   return `$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
-function toUnits(amount: bigint, decimals: number): number {
+export function toUnits(amount: bigint, decimals: number): number {
   const neg = amount < 0n;
   const abs = neg ? -amount : amount;
   const base = 10n ** BigInt(decimals);
@@ -107,7 +107,8 @@ export function outflowOf(
   if (d.isSwap && seen) {
     // The decoder also emits a transfer for native value attached to a router call.
     // All other explicit payments remain a floor on the observed balance loss.
-    const nativePayments = toUnits(d.nativeWei - d.nativeToSwapWei, 18) * nativePrice;
+    const direct = d.nativeWei > d.nativeToSwapWei ? d.nativeWei - d.nativeToSwapWei : 0n;
+    const nativePayments = toUnits(direct, 18) * nativePrice;
     // A simulated swap says what the market would give now, not what it will give when the
     // transaction lands. So the share of a swap the policy is prepared to lose is counted as spent
     // whatever the simulation shows, and the outflow limit therefore bounds how much can be put
@@ -115,7 +116,8 @@ export function outflowOf(
     const atRisk = policy.rules.swapReturns ? (seen.out * (100 - policy.rules.swapReturns.minReturnPct)) / 100 : 0;
     return d.approvalsUsd + Math.max(0, d.transfersUsd + nativePayments, seen.out - seen.in, atRisk);
   }
-  return Math.max(d.transfersUsd + toUnits(d.nativeWei, 18) * nativePrice + d.approvalsUsd, seen?.out ?? 0);
+  // A new allowance always stacks on top: it is value that can still be pulled after execution.
+  return d.approvalsUsd + Math.max(d.transfersUsd + toUnits(d.nativeWei, 18) * nativePrice, seen?.out ?? 0);
 }
 
 /**

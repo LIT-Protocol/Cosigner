@@ -21,28 +21,35 @@ import { Worker, type SafeRow } from './worker.js';
 const env = process.env;
 const need = (k: string) => env[k] || (() => { throw new Error(`${k} is required`); })();
 
-const port = Number(env.PORT ?? 8080);
+const posInt = (raw: string | undefined, fallback: number, min = 1) => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
+};
+
+const port = posInt(env.PORT, 8080);
 const origin = new URL(env.PUBLIC_ORIGIN ?? `http://localhost:${port}`);
 const db = connect(need('DATABASE_URL'));
 const auth = new Auth(db, need('ADMIN_TOKEN'), origin);
 const sts = new SafeService(env.SAFE_API_KEY);
 const runner = runnerFromEnv();
 const chainView = new Onchain(need('ALCHEMY_API_KEY'), env.RELAYER_PRIVATE_KEY as Hex | undefined);
-const pollSeconds = Number(env.POLL_SECONDS ?? 60);
+const pollSeconds = posInt(env.POLL_SECONDS, 60, 5);
 const guards: Record<number, Address | null> = Object.fromEntries(
   Object.values(CHAINS).map((c) => [c.id, ((env[`GUARD_ADDRESS_${c.id}`] as Address | undefined) ?? c.guard)?.toLowerCase() as Address | null ?? null]),
 );
 const worker = new Worker(db, sts, runner, chainView, {
   rpc: { alchemy: env.ALCHEMY_API_KEY, infura: env.INFURA_API_KEY },
-  recheckSeconds: Number(env.RECHECK_SECONDS ?? 900),
+  recheckSeconds: posInt(env.RECHECK_SECONDS, 900, 30),
   publicOrigin: origin.origin,
 });
-const MAX_SAFES_PER_OWNER = Number(env.MAX_SAFES_PER_OWNER ?? 5);
+const MAX_SAFES_PER_OWNER = posInt(env.MAX_SAFES_PER_OWNER, 5);
 /** Fresh exposure reports per day. Each costs one Safe Transaction Service request. */
-const SCAN_DAILY_LIMIT = Number(env.SCAN_DAILY_LIMIT ?? 300);
+const SCAN_DAILY_LIMIT = posInt(env.SCAN_DAILY_LIMIT, 300, 0);
 const SCAN_CACHE_MINUTES = 60;
 const scanLimit = new RateLimit(12, 10 * 60_000);
 const leadLimit = new RateLimit(5, 60 * 60_000);
+const authLimit = new RateLimit(30, 10 * 60_000);
+const alertLimit = new RateLimit(5, 10 * 60_000);
 const leadsWebhook = validWebhook(env.LEADS_WEBHOOK_URL) ? env.LEADS_WEBHOOK_URL : null;
 
 class HttpError extends Error {
@@ -73,11 +80,22 @@ function canSee(who: Who, safe: SafeRow): boolean {
   return safe.owners.includes(who.address);
 }
 
-async function safeFor(who: Who, id: string): Promise<SafeRow> {
+async function safeFor(who: Who, id: string, verifyLiveOwner = false): Promise<SafeRow> {
   const { rows } = await db.query<SafeRow>('select * from safes where id = $1', [id]);
   // The same answer whether the Safe is missing or not yours.
   if (!rows[0] || !canSee(who, rows[0])) throw new HttpError(404, 'not found');
-  return rows[0];
+  const safe = rows[0];
+  if (verifyLiveOwner && who?.kind === 'owner') {
+    const liveOwners = await chainView.owners(safe.chain_id, safe.address).catch(() => null);
+    if (liveOwners) {
+      if (liveOwners.length !== safe.owners.length || liveOwners.some((o, i) => o !== safe.owners[i])) {
+        await db.query('update safes set owners = $2 where id = $1', [safe.id, liveOwners]);
+        safe.owners = liveOwners;
+      }
+      if (!liveOwners.includes(who.address)) throw new HttpError(404, 'not found');
+    }
+  }
+  return safe;
 }
 
 /** What the dashboard shows for one Safe. */
@@ -123,8 +141,12 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
   if (method !== 'GET' && who?.kind !== 'admin' && !auth.sameOrigin(req)) throw new HttpError(403, 'cross-site request');
 
   // ---- sign-in
-  if (method === 'GET' && path === '/api/auth/nonce') return { nonce: await auth.nonce() };
+  if (method === 'GET' && path === '/api/auth/nonce') {
+    if (!authLimit.take(`nonce:${clientIp(req)}`)) throw new HttpError(429, 'too many sign-in attempts. Try again shortly.');
+    return { nonce: await auth.nonce() };
+  }
   if (method === 'POST' && path === '/api/auth/login') {
+    if (!authLimit.take(`login:${clientIp(req)}`)) throw new HttpError(429, 'too many sign-in attempts. Try again shortly.');
     const b = await body(req);
     try {
       const { address, cookie } = await auth.login(b.message, b.signature);
@@ -190,8 +212,11 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     if (!state) throw new HttpError(404, `no Safe at that address on ${chain(chainId).name}`);
     if (who.kind === 'owner') {
       if (!state.owners.includes(who.address)) throw new HttpError(403, 'your wallet is not an owner of that Safe');
-      const mine = await db.query('select count(*)::int as n from safes where created_by = $1', [who.address]);
-      if (mine.rows[0].n >= MAX_SAFES_PER_OWNER) throw new HttpError(403, `you can add up to ${MAX_SAFES_PER_OWNER} Safes for now`);
+      const existing = await db.query('select 1 from safes where chain_id = $1 and address = $2', [chainId, address]);
+      if (!existing.rowCount) {
+        const mine = await db.query('select count(*)::int as n from safes where created_by = $1', [who.address]);
+        if (mine.rows[0].n >= MAX_SAFES_PER_OWNER) throw new HttpError(403, `you can add up to ${MAX_SAFES_PER_OWNER} Safes for now`);
+      }
     }
     const info = await sts.info(chainId, address).catch(() => null);
     const policy = defaultPolicy(chainId, address);
@@ -200,7 +225,7 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     const { rows } = await db.query<SafeRow>(
       `insert into safes (chain_id, address, label, policy, policy_hash, cosigner, info, owners, created_by, guard, template_sha)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       on conflict (chain_id, address) do update set info = excluded.info, owners = excluded.owners returning *`,
+       on conflict (chain_id, address) do update set info = coalesce(excluded.info, safes.info), owners = excluded.owners returning *`,
       [
         chainId,
         address,
@@ -222,8 +247,10 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
 
   const m = path.match(/^\/api\/safes\/(\d+)(?:\/([a-z-]+)(?:\/([a-z-]+))?)?$/);
   if (!m) throw new HttpError(404, 'not found');
-  const safe = await safeFor(who, m[1]!);
   const sub = m[2];
+  const verifyLiveOwner =
+    method === 'DELETE' || (method === 'PUT' && (sub === 'policy' || sub === 'settings'));
+  const safe = await safeFor(who, m[1]!, verifyLiveOwner);
   const guard = safe.guard;
 
   if (!sub && method === 'GET') {
@@ -273,13 +300,16 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
 
   if (sub === 'test-alert' && method === 'POST') {
     if (!safe.webhook_url) throw new HttpError(400, 'no webhook saved');
-    await notify(safe.webhook_url, `Lit Cosigner test alert for ${safe.label ?? safe.address}. Alerts are working.`);
+    if (!alertLimit.take(`alert:${safe.id}`)) throw new HttpError(429, 'sent several test alerts already. Try again in a few minutes.');
+    const delivered = await notify(safe.webhook_url, `Lit Cosigner test alert for ${safe.label ?? safe.address}. Alerts are working.`);
+    if (!delivered) throw new HttpError(502, 'the webhook did not accept the message. Check the URL and try again.');
     return { ok: true };
   }
 
   if (sub === 'check' && method === 'POST') {
     const last = lastCheck.get(safe.id) ?? 0;
     if (Date.now() - last < 10_000) throw new HttpError(429, 'checked a moment ago');
+    if (lastCheck.size > 5_000) lastCheck.clear();
     lastCheck.set(safe.id, Date.now());
     await worker.pollSafe(safe);
     return { ok: true };
@@ -289,7 +319,7 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     if (!guard) throw new HttpError(400, `the guard is not deployed on ${chain(safe.chain_id).name} yet`);
     const kind = m[3] as PlanKind;
     if (!['enable', 'policy', 'exit', 'cancel-exit', 'remove'].includes(kind)) throw new HttpError(404, 'not found');
-    const days = Math.min(30, Math.max(1, Number(url.searchParams.get('exitDays') ?? 7) || 7));
+    const days = Math.min(30, Math.max(1, Math.round(Number(url.searchParams.get('exitDays') ?? 7) || 7)));
     try {
       return plan(kind, safe, guard, days);
     } catch (e) {
@@ -329,7 +359,7 @@ async function scan(req: IncomingMessage, url: URL): Promise<ScanReport & { also
   );
   if (cached.rows[0]) return { ...cached.rows[0].report, alsoOn };
 
-  const today = await db.query(`select count(*)::int as n from scans where created_at > now() - interval '1 day'`);
+  const today = await db.query(`select count(*)::int as n from scans where created_at > now() - interval '1 day' and report -> 'history' is not null`);
   const overQuota = today.rows[0].n >= SCAN_DAILY_LIMIT;
   const report = await scanSafe(chainView.client(chainId), chainId, ref.address, guards[chainId] ?? null, () => {
     // Over the daily budget, the report is still given, without the history section.
@@ -337,7 +367,10 @@ async function scan(req: IncomingMessage, url: URL): Promise<ScanReport & { also
     return sts.recentExecuted(chainId, ref.address, HISTORY_LIMIT);
   });
   if (!report) throw new HttpError(404, `no Safe at that address on ${chain(chainId).name}`);
-  await db.query('insert into scans (chain_id, address, report) values ($1, $2, $3)', [chainId, ref.address, JSON.stringify(report)]);
+  // Only cache complete reports so a temporary Safe API error or quota pause does not poison the cache.
+  if (report.history !== null) {
+    await db.query('insert into scans (chain_id, address, report) values ($1, $2, $3)', [chainId, ref.address, JSON.stringify(report)]);
+  }
   return { ...report, alsoOn };
 }
 
@@ -384,11 +417,16 @@ function send(res: ServerResponse, status: number, value: unknown) {
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', 'http://localhost');
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
   if (origin.protocol === 'https:') res.setHeader('strict-transport-security', 'max-age=31536000');
   try {
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      throw new HttpError(400, 'bad request URL');
+    }
     if (url.pathname === '/health') {
       await db.query('select 1');
       return send(res, 200, { ok: true, runner: runner.kind });

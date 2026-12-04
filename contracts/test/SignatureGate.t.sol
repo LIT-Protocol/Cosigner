@@ -66,7 +66,7 @@ contract SignatureGateTest is Test {
 
     function _enforce() internal {
         _exec(address(safe), abi.encodeWithSignature("setFallbackHandler(address)", address(gate)));
-        _exec(address(guard), abi.encodeCall(CosignerGuard.setup, (cosigner, bytes32(0), 1 days)));
+        _exec(address(guard), abi.encodeCall(CosignerGuard.setup, (cosigner, keccak256("policy"), 1 days)));
         _exec(address(safe), abi.encodeWithSignature("setGuard(address)", address(guard)));
     }
 

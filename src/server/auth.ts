@@ -3,13 +3,14 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { verifyMessage } from 'viem';
-import { parseSiweMessage } from 'viem/siwe';
+import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import type { Address, Hex } from '../policy/types.js';
 import type { Db } from './db.js';
 
 const COOKIE = 'cosigner_session';
 const SESSION_DAYS = 7;
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const shaBuf = (s: string) => createHash('sha256').update(s).digest();
 
 export type Who = { kind: 'admin' } | { kind: 'owner'; address: Address } | null;
 
@@ -33,10 +34,21 @@ export class Auth {
     if (typeof message !== 'string' || typeof signature !== 'string' || message.length > 2000) throw new Error('bad request');
     const m = parseSiweMessage(message);
     if (!m.address || !m.nonce || !m.domain || !m.uri) throw new Error('not a sign-in message');
-    if (m.domain !== this.origin.host) throw new Error('sign-in message is for a different site');
-    if (new URL(m.uri).origin !== this.origin.origin) throw new Error('sign-in message is for a different site');
+    let parsedUri: URL;
+    try {
+      parsedUri = new URL(m.uri);
+    } catch {
+      throw new Error('sign-in message has an invalid URI');
+    }
+    if (m.domain !== this.origin.host || parsedUri.origin !== this.origin.origin) {
+      throw new Error('sign-in message is for a different site');
+    }
     if (m.expirationTime && m.expirationTime.getTime() < Date.now()) throw new Error('sign-in message expired');
+    if (m.notBefore && m.notBefore.getTime() > Date.now()) throw new Error('sign-in message is not valid yet');
     if (m.issuedAt && Math.abs(m.issuedAt.getTime() - Date.now()) > 15 * 60_000) throw new Error('sign-in message is stale');
+    if (!validateSiweMessage({ message: m, domain: this.origin.host, nonce: m.nonce, time: new Date() })) {
+      throw new Error('not a valid sign-in message');
+    }
     // The nonce is single-use: deleting it is what admits the login.
     const used = await this.db.query('delete from login_nonces where nonce = $1 and expires_at > now()', [m.nonce]);
     if (used.rowCount !== 1) throw new Error('sign-in nonce is unknown or was already used');
@@ -60,11 +72,11 @@ export class Auth {
   }
 
   async who(req: IncomingMessage): Promise<Who> {
-    const bearer = (req.headers.authorization ?? '').replace(/^Bearer /, '');
-    if (bearer) {
-      const a = Buffer.from(bearer);
-      const b = Buffer.from(this.adminToken);
-      return a.length === b.length && timingSafeEqual(a, b) ? { kind: 'admin' } : null;
+    const authHeader = req.headers.authorization ?? '';
+    if (authHeader.startsWith('Bearer ')) {
+      const bearer = authHeader.slice(7);
+      if (!bearer || !this.adminToken) return null;
+      return timingSafeEqual(shaBuf(bearer), shaBuf(this.adminToken)) ? { kind: 'admin' } : null;
     }
     const token = this.token(req);
     if (!token) return null;
@@ -75,7 +87,16 @@ export class Auth {
   /** Cookie-authenticated writes must come from our own pages. */
   sameOrigin(req: IncomingMessage): boolean {
     const origin = req.headers.origin;
-    return origin === undefined || origin === this.origin.origin;
+    if (typeof origin === 'string') return origin === this.origin.origin;
+    const referer = req.headers.referer;
+    if (typeof referer === 'string') {
+      try {
+        return new URL(referer).origin === this.origin.origin;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   private token(req: IncomingMessage): string | null {

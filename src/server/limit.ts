@@ -24,9 +24,12 @@ export class RateLimit {
 
 /** The caller's address as the hosting edge reports it. */
 export function clientIp(req: IncomingMessage): string {
-  const real = req.headers['x-real-ip'];
-  if (typeof real === 'string' && real) return real;
+  // Prefer the rightmost X-Forwarded-For entry appended by the hosting edge proxy before X-Real-IP,
+  // since proxies like Railway append to X-Forwarded-For without stripping client-sent X-Real-IP.
   const fwd = req.headers['x-forwarded-for'];
   const last = (Array.isArray(fwd) ? fwd.join(',') : (fwd ?? '')).split(',').map((s) => s.trim()).filter(Boolean).pop();
-  return last ?? req.socket.remoteAddress ?? 'unknown';
+  if (last) return last.slice(0, 64);
+  const real = req.headers['x-real-ip'];
+  if (typeof real === 'string' && real.trim()) return real.trim().slice(0, 64);
+  return req.socket.remoteAddress ?? 'unknown';
 }

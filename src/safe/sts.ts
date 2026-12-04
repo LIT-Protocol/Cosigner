@@ -44,7 +44,10 @@ export class SafeService {
   private async get(chainId: number, path: string): Promise<any> {
     const url = `${this.base}/${chain(chainId).safeSlug}/api${path}`;
     this.requests++;
-    const res = await fetch(url, { headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {} });
+    const res = await fetch(url, {
+      headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
+      signal: AbortSignal.timeout(20_000),
+    });
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`Safe service ${res.status} for ${path}: ${(await res.text()).slice(0, 200)}`);
     return res.json();
@@ -91,8 +94,14 @@ export class SafeService {
   ): Promise<{ recipient: Address; txHash: Hex; tx?: SafeTxJson } | null> {
     const j = await this.get(chainId, `/v1/safes/${getAddress(safe)}/transfers/?to=${getAddress(recipient)}&limit=10`);
     const out = (j?.results ?? []).filter((t: any) => t.from?.toLowerCase() === safe.toLowerCase() && t.transactionHash);
-    // The co-signer only accepts a transfer that moved something.
-    const erc20 = out.find((t: any) => t.type === 'ERC20_TRANSFER' && t.value !== '0');
+    const erc20 = out.find((t: any) => {
+      if (t.type !== 'ERC20_TRANSFER' || !t.value) return false;
+      try {
+        return BigInt(t.value) > 0n;
+      } catch {
+        return false;
+      }
+    });
     if (erc20) return { recipient, txHash: erc20.transactionHash };
     const ether = out.find((t: any) => t.type === 'ETHER_TRANSFER');
     if (!ether) return null;

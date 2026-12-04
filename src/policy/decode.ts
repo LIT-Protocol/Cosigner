@@ -25,6 +25,9 @@ export const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3';
 /** The amount recorded for an allowance with no limit of its own (an operator, a DAI permit). */
 const MAX = (1n << 256n) - 1n;
 
+
+const UINT160_MASK = (1n << 160n) - 1n;
+
 const SEL = {
   multiSend: '0x8d80ff0a',
   transfer: '0xa9059cbb',
@@ -142,8 +145,11 @@ function walk(call: Call, ctx: DecodeContext, out: Effect[], depth: number) {
   if (ctx.guard && to === lc(ctx.guard)) {
     const action = GUARD_ADMIN[selector] ?? `guard.unknown(${selector})`;
     // Starting the exit and cancelling it are never delayed: the first is the owners' right, and
-    // the second only ever restores protection.
-    const exempt = action === 'guard.scheduleDisable' || action === 'guard.cancelDisable';
+    // the second only ever restores protection. Both take no arguments and carry no value.
+    const exempt =
+      (action === 'guard.scheduleDisable' || action === 'guard.cancelDisable') &&
+      byteLen(data) === 4 &&
+      call.value === 0n;
     out.push({ kind: 'authority', action, target: to, exempt });
     if (call.value > 0n) out.push({ kind: 'nativeTransfer', to, amount: call.value });
     return;
@@ -161,7 +167,7 @@ function walk(call: Call, ctx: DecodeContext, out: Effect[], depth: number) {
   const transfer = (recipient: Address, amount: bigint) => out.push({ kind: 'erc20Transfer', token: to, to: recipient, amount });
   if (to === PERMIT2 && selector === SEL.permit2Approve) {
     // The allowance is on the token named in the call, not on Permit2.
-    approve(wordAddr(data, 0), wordAddr(data, 1), wordUint(data, 2));
+    approve(wordAddr(data, 0), wordAddr(data, 1), wordUint(data, 2) & UINT160_MASK);
   } else if (selector === SEL.transfer) {
     transfer(wordAddr(data, 0), wordUint(data, 1));
   } else if (
@@ -200,13 +206,19 @@ function walk(call: Call, ctx: DecodeContext, out: Effect[], depth: number) {
  */
 export function parseMultiSend(data: Hex): Call[] | null {
   try {
+    if (!/^0x([0-9a-f]{2})*$/.test(data) || data.length < 10) return null;
     const body = data.slice(10);
-    if (body.length < 128) return null;
-    const offset = Number(BigInt(`0x${body.slice(0, 64)}`));
-    if (offset !== 32) return null;
-    const length = Number(BigInt(`0x${body.slice(64, 128)}`));
-    const packed = body.slice(128, 128 + length * 2);
-    if (packed.length !== length * 2) return null;
+    const bodyBytes = BigInt(body.length / 2);
+    if (bodyBytes < 64n) return null;
+    const offset = BigInt(`0x${body.slice(0, 64)}`);
+    if (offset < 32n || offset + 32n > bodyBytes) return null;
+    const lenStart = Number(offset) * 2;
+    const length = BigInt(`0x${body.slice(lenStart, lenStart + 64)}`);
+    if (offset + 32n + length > bodyBytes) return null;
+    const packedStart = lenStart + 64;
+    const packedLen = Number(length) * 2;
+    const packed = body.slice(packedStart, packedStart + packedLen);
+    if (packed.length !== packedLen) return null;
     const calls: Call[] = [];
     let i = 0;
     while (i < packed.length) {
@@ -214,9 +226,10 @@ export function parseMultiSend(data: Hex): Call[] | null {
       const operation = parseInt(packed.slice(i, i + 2), 16);
       const to = `0x${packed.slice(i + 2, i + 42)}` as Address;
       const value = BigInt(`0x${packed.slice(i + 42, i + 106)}`);
-      const dataLen = Number(BigInt(`0x${packed.slice(i + 106, i + 170)}`));
-      const end = i + 170 + dataLen * 2;
-      if (end > packed.length) return null;
+      const dataLenBig = BigInt(`0x${packed.slice(i + 106, i + 170)}`);
+      const remainingBytes = BigInt((packed.length - (i + 170)) / 2);
+      if (dataLenBig > remainingBytes) return null;
+      const end = i + 170 + Number(dataLenBig) * 2;
       calls.push({ operation, to, value, data: `0x${packed.slice(i + 170, end)}` });
       i = end;
     }

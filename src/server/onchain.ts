@@ -30,6 +30,9 @@ export const safeAbi = parseAbi([
   'function getModulesPaginated(address start, uint256 pageSize) view returns (address[] modules, address next)',
 ]);
 
+const slotAddr = (word: Hex | undefined): Address =>
+  `0x${(word ?? '').replace(/^0x/i, '').toLowerCase().padStart(64, '0').slice(-40)}` as Address;
+
 export interface GuardState {
   /** Address in the Safe's guard slot. */
   installed: Address;
@@ -99,7 +102,7 @@ export class Onchain {
       fallbackHandler: `0x${(handler ?? '0x').slice(-40).padStart(40, '0')}` as Address,
       guard: cfg
         ? {
-            installed: `0x${(slot ?? '0x').slice(-40).padStart(40, '0')}` as Address,
+            installed: slotAddr(slot),
             cosigner: cfg.cosigner.toLowerCase() as Address,
             policyHash: cfg.policyHash,
             exitDelay: cfg.exitDelay,
@@ -107,6 +110,27 @@ export class Onchain {
           }
         : null,
     };
+  }
+
+  /** Reads the Safe's current owners directly from chain. */
+  async owners(chainId: number, safe: Address): Promise<Address[]> {
+    const owners = await this.client(chainId).readContract({ address: safe, abi: safeAbi, functionName: 'getOwners' });
+    return owners.map((o) => o.toLowerCase() as Address);
+  }
+
+  /** Reads the Safe's nonce at the start of an outflow window (block-based, matching collectFacts). */
+  async windowStartNonce(chainId: number, safe: Address, windowHours: number): Promise<number | null> {
+    try {
+      const c = this.client(chainId);
+      const head = await c.getBlockNumber();
+      const windowBlocks = BigInt(Math.ceil((windowHours * 3600) / chain(chainId).blockTime));
+      // Look 10 blocks further back than collectFacts so slight block progression cannot miss a tx.
+      const startBlock = head > windowBlocks + 10n ? head - windowBlocks - 10n : 0n;
+      const n = await c.readContract({ address: safe, abi: safeAbi, functionName: 'nonce', blockNumber: startBlock });
+      return Number(n);
+    } catch {
+      return null;
+    }
   }
 
   /** Posts the co-signer's approval to the guard, unless it is already there. Returns the tx hash. */

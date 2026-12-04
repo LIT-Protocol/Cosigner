@@ -87,7 +87,7 @@ and never sends a Safe or wallet address in an event. A signed-in owner is ident
 
 ## Deployments
 
-`CosignerGuard` (unaudited) is at `0x95F651DFCc1037bfd1F63fF9D0229B88CA8f5167` on Ethereum, Base
+`CosignerGuard` (unaudited) is at `0x72F6B6b2388be86137012D7e51B97294bda87490` on Ethereum, Base
 and Arbitrum, deployed with `npm run deploy-guard`.
 
 ## Changing the action

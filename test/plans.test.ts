@@ -26,7 +26,7 @@ test('a Transaction Builder file carries the checksum Safe expects', () => {
 });
 
 test('turning enforcement on also stops the Safe signing messages off-chain', () => {
-  const guard = '0x95f651dfcc1037bfd1f63ff9d0229b88ca8f5167' as const;
+  const guard = '0x72f6b6b2388be86137012d7e51b97294bda87490' as const;
   const safe = (fallbackHandler: string | null) =>
     ({ chain_id: 1, address: '0x86919d69d4f7f847630713498a36998e9a5a6f59', cosigner: guard, policy_hash: `0x${'11'.repeat(32)}`, info: { fallbackHandler } }) as any;
   const handlerSet = (step: { data: `0x${string}` }) => decodeFunctionData({ abi: safeAbi, data: step.data }).args![0];

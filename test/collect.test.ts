@@ -143,8 +143,8 @@ test('an allowance granted earlier in the window still counts against the limit'
   assert.equal(await windowUsd(approve(ROUTER, usdc(200_000)), approve(STRANGER, 0n)), 0);
   // An address listed only to be paid collects an allowance like any other payment.
   assert.equal(await windowUsd(approve(DEEL, usdc(200_000))), 200_000);
-  // Spent in the same transaction it was granted in, it is one outflow, not two.
-  assert.equal(await windowUsd(approve(STRANGER, usdc(200_000), [moved(USDC, SAFE, STRANGER, usdc(200_000))])), 200_000);
+  // It stacks on what the transaction moved: the allowance can still be drawn on afterwards.
+  assert.equal(await windowUsd(approve(STRANGER, usdc(200_000), [moved(USDC, SAFE, STRANGER, usdc(50_000))])), 250_000);
 });
 
 test('a swap earlier in the window counts for what it put at risk, not what passed through it', async () => {

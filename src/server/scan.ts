@@ -15,10 +15,10 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 const feedAbi = parseAbi(['function latestRoundData() view returns (uint80, int256 answer, uint256, uint256, uint80)']);
 /** Safes older than 1.1.0 list their modules with this instead of getModulesPaginated. */
 const oldModulesAbi = parseAbi(['function getModules() view returns (address[])']);
-/** An approval this large is "spend everything, for ever". */
-const UNLIMITED = 1n << 255n;
+/** An approval this large is "spend everything, for ever" (includes Permit2 uint160 max). */
+const UNLIMITED = 1n << 128n;
 /** An allowance still this large has not been revoked or used up. Some tokens count down from the maximum. */
-const STILL_UNLIMITED = 1n << 200n;
+const STILL_UNLIMITED = 1n << 128n;
 /** Approvals checked against the chain per report. */
 const APPROVAL_CHECKS = 25;
 const DAY_MS = 24 * 3600 * 1000;
@@ -109,7 +109,7 @@ export interface ScanReport {
 }
 
 const slotAddress = (word: Hex | undefined): Address | null => {
-  const a = `0x${(word ?? '0x').slice(-40).padStart(40, '0')}` as Address;
+  const a = `0x${(word ?? '').replace(/^0x/i, '').toLowerCase().padStart(64, '0').slice(-40)}` as Address;
   return a === ZERO ? null : a;
 };
 
@@ -152,7 +152,7 @@ export async function scanSafe(
   ]);
   if (!owners?.length || !threshold || nonce === null) return null;
 
-  const ethUsd = round ? Number(round[1]) / 1e8 : 0;
+  const ethUsd = round && round[1] > 0n ? Number(round[1]) / 1e8 : 0;
   const priced = [
     { symbol: c.nativeSymbol, token: null as Address | null, raw: native ?? 0n, decimals: 18, price: ethUsd },
     { symbol: 'WETH', token: c.weth, raw: weth ?? 0n, decimals: 18, price: ethUsd },
@@ -192,9 +192,15 @@ export async function scanSafe(
     const days: { at: number; usd: number }[] = [];
     const h = { delegatecalls: 0, authorityChanges: 0, largestOutflowUsd: 0 };
     for (const t of done) {
+      let parsed;
+      try {
+        parsed = txFromJson(t.tx);
+      } catch {
+        continue;
+      }
       let out = 0;
       const paid = new Set<string>();
-      for (const e of decodeEffects(txFromJson(t.tx), { safe: address, guard: cosignerGuard })) {
+      for (const e of decodeEffects(parsed, { safe: address, guard: cosignerGuard })) {
         if (e.kind === 'delegatecall') {
           if (SAFE_LIBRARIES.includes(e.to)) continue;
           h.delegatecalls++;

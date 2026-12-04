@@ -55,6 +55,7 @@ export function chipotleRunner(opts: { baseUrl: string; usageKey: string }): Run
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': opts.usageKey },
         body: JSON.stringify({ code: codeFor(target), js_params: params }),
+        signal: AbortSignal.timeout(60_000),
       });
       const text = await res.text();
       let envelope: any;

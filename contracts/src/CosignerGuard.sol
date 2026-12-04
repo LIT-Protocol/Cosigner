@@ -50,9 +50,11 @@ contract CosignerGuard {
     uint256 private constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     mapping(address safe => Config) private _config;
-    /// @notice The last second at which each approved Safe transaction may still execute. An
-    ///         approval is a judgement made against the chain as it stood, so it does not keep.
-    mapping(address safe => mapping(bytes32 safeTxHash => uint64)) public approvedUntil;
+    /// @dev Bumped whenever the Safe's co-signer or policy changes, which voids earlier approvals.
+    mapping(address safe => uint64) private _generation;
+    /// @dev The last second at which each approved Safe transaction may still execute. An approval
+    ///      is a judgement made against the chain as it stood, so it does not keep.
+    mapping(address safe => mapping(uint64 generation => mapping(bytes32 safeTxHash => uint64))) private _approvedUntil;
 
     event Setup(address indexed safe, address indexed cosigner, bytes32 policyHash, uint32 exitDelay);
     event CosignerChanged(address indexed safe, address indexed cosigner);
@@ -64,6 +66,7 @@ contract CosignerGuard {
     error AlreadySetUp();
     error NotSetUp();
     error ZeroCosigner();
+    error ZeroPolicyHash();
     error BadExitDelay();
     error DisableAlreadyScheduled();
     error NoDisableScheduled();
@@ -72,15 +75,19 @@ contract CosignerGuard {
 
     // ---------------------------------------------------------------- configuration, called by the Safe
 
-    /// @notice First-time configuration. Call from the Safe, in the same batch as `setGuard`.
+    /// @notice First-time configuration, or re-configuration after an exit delay has elapsed.
+    ///         Call from the Safe, in the same batch as `setGuard`.
     function setup(address cosigner, bytes32 policyHash, uint32 exitDelay) external {
         Config storage c = _config[msg.sender];
-        if (c.cosigner != address(0)) revert AlreadySetUp();
+        if (enforcing(msg.sender)) revert AlreadySetUp();
         if (cosigner == address(0)) revert ZeroCosigner();
+        if (policyHash == bytes32(0)) revert ZeroPolicyHash();
         if (exitDelay < MIN_EXIT_DELAY || exitDelay > MAX_EXIT_DELAY) revert BadExitDelay();
         c.cosigner = cosigner;
         c.policyHash = policyHash;
         c.exitDelay = exitDelay;
+        c.disableAt = 0;
+        _generation[msg.sender]++;
         emit Setup(msg.sender, cosigner, policyHash, exitDelay);
     }
 
@@ -89,13 +96,16 @@ contract CosignerGuard {
         if (c.cosigner == address(0)) revert NotSetUp();
         if (cosigner == address(0)) revert ZeroCosigner();
         c.cosigner = cosigner;
+        _generation[msg.sender]++;
         emit CosignerChanged(msg.sender, cosigner);
     }
 
     function setPolicyHash(bytes32 policyHash) external {
         Config storage c = _config[msg.sender];
         if (c.cosigner == address(0)) revert NotSetUp();
+        if (policyHash == bytes32(0)) revert ZeroPolicyHash();
         c.policyHash = policyHash;
+        _generation[msg.sender]++;
         emit PolicyChanged(msg.sender, policyHash);
     }
 
@@ -125,8 +135,11 @@ contract CosignerGuard {
         address cosigner = _config[safe].cosigner;
         if (cosigner == address(0)) revert NotSetUp();
         if (_recover(approvalDigest(safe, safeTxHash, validUntil), signature) != cosigner) revert BadSignature();
+        uint64 generation = _generation[safe];
         // Replaying an older approval cannot cut a newer one short.
-        if (validUntil > approvedUntil[safe][safeTxHash]) approvedUntil[safe][safeTxHash] = validUntil;
+        if (validUntil > _approvedUntil[safe][generation][safeTxHash]) {
+            _approvedUntil[safe][generation][safeTxHash] = validUntil;
+        }
         emit Approved(safe, safeTxHash, validUntil);
     }
 
@@ -147,6 +160,17 @@ contract CosignerGuard {
     }
 
     // ---------------------------------------------------------------- views
+
+    /// @notice The last second at which `safeTxHash` may execute under its current approval. Zero
+    ///         if it has none.
+    function approvedUntil(address safe, bytes32 safeTxHash) public view returns (uint64) {
+        return _approvedUntil[safe][_generation[safe]][safeTxHash];
+    }
+
+    /// @notice True while `safeTxHash` holds an approval that has not lapsed.
+    function approved(address safe, bytes32 safeTxHash) external view returns (bool) {
+        return block.timestamp <= approvedUntil(safe, safeTxHash);
+    }
 
     function config(address safe) external view returns (Config memory) {
         return _config[safe];
@@ -184,7 +208,7 @@ contract CosignerGuard {
 
         bytes32 safeTxHash = _safeTxHash(keccak256(data));
         // Never approved reads as zero, which is always in the past.
-        if (block.timestamp > approvedUntil[msg.sender][safeTxHash]) revert NotApproved(safeTxHash);
+        if (block.timestamp > approvedUntil(msg.sender, safeTxHash)) revert NotApproved(safeTxHash);
     }
 
     function checkAfterExecution(bytes32, bool) external view {}
