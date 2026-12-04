@@ -16,7 +16,8 @@ not put a Safe that holds real funds behind it yet.
    chain from two RPC providers that must agree, simulates the transaction, and applies the policy
    (`src/policy`).
 4. If the transaction passes, the action signs an approval. Anyone can post it to the
-   `CosignerGuard` contract (`contracts/`), which otherwise blocks execution.
+   `CosignerGuard` contract (`contracts/`), which otherwise blocks execution. An approval lapses
+   after a day (an hour for a swap), and the service renews it while the transaction waits.
 
 What keeps this honest:
 
@@ -38,10 +39,10 @@ What keeps this honest:
 |---|---|
 | New recipient delay | Payments, approvals and calls to addresses the Safe has never dealt with wait (default 24 hours). |
 | Outflow limit | Caps the value that may leave in a window (default $250,000 in 24 hours). |
-| Unknown DELEGATECALL | Refused unless the target is listed. Safe's MultiSendCallOnly is decoded and its inner calls are checked one by one. |
+| Unknown DELEGATECALL | Refused unless the target is listed. Safe's MultiSend and MultiSendCallOnly are decoded and their inner calls are checked one by one. A batch that cannot be read in full is always refused. |
 | Confirm above | Large payments wait for owner passkey confirmations. Verification is not built yet, so these stay held. |
 | Authority delay | Owner, threshold, module, guard and co-signer changes wait (default 48 hours). |
-| Swap returns | Calls to contracts marked `swap` must return most of the value they take, by simulation. |
+| Swap returns | Calls to contracts marked `swap` must return most of the value they take, by simulation. The share a swap is allowed to lose (10% by default) counts toward the outflow limit whatever the simulation shows, so the limit also caps how much can go through swaps. |
 
 ## Layout
 
@@ -86,7 +87,7 @@ and never sends a Safe or wallet address in an event. A signed-in owner is ident
 
 ## Deployments
 
-`CosignerGuard` (unaudited) is at `0xCD693Eb5E7d3A6303b3CabBBFe191B26081B5B84` on Ethereum, Base
+`CosignerGuard` (unaudited) is at `0x95F651DFCc1037bfd1F63fF9D0229B88CA8f5167` on Ethereum, Base
 and Arbitrum, deployed with `npm run deploy-guard`.
 
 ## Changing the action

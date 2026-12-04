@@ -139,6 +139,7 @@ function describe(e: any, s: any): string {
     case 'erc20Approve': return BigInt(e.amount) >= 1n << 128n ? `Let ${name(e.spender)} spend unlimited ${amount('0', e.token).split(' ').slice(1).join(' ')}` : `Let ${name(e.spender)} spend ${amount(e.amount, e.token)}`;
     case 'authority': return `Change control: ${e.action}`;
     case 'delegatecall': return `DELEGATECALL into ${name(e.to)}`;
+    case 'undecodable': return 'A batch that could not be read';
     case 'call': return `Call ${name(e.to)}${e.selector && e.selector !== '0x' ? ` (${e.selector})` : ''}`;
     default: return e.kind;
   }
@@ -203,6 +204,7 @@ function TxRow({ t, s }: { t: any; s: any }) {
       {t.approval_error && <ErrorText>Posting the approval on-chain failed and will be retried: {t.approval_error}</ErrorText>}
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
         {until && <span>Can be signed after {until.toLocaleString()}</span>}
+        {t.status === 'queued' && t.decision === 'sign' && t.result?.approval?.validUntil ? <span>Approved until {new Date(t.result.approval.validUntil * 1000).toLocaleString()}</span> : null}
         {v && v.outflowUsd > 0 ? <span>Moves {usd(v.outflowUsd)} out</span> : null}
         {t.approval_tx && t.approval_tx !== 'already' ? <a class={link} href={`${s.explorer}/tx/${t.approval_tx}`} target="_blank" rel="noopener">Approval<Icon name="external" class="size-3" /></a> : null}
         {t.execution_tx ? <a class={link} href={`${s.explorer}/tx/${t.execution_tx}`} target="_blank" rel="noopener">Execution<Icon name="external" class="size-3" /></a> : null}
@@ -322,7 +324,7 @@ function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
           <RuleRow on={!!r.authorityDelay} toggle={toggle('authorityDelay')} title="Delay changes of control" help="Owners, threshold, modules, the guard and the co-signer itself.">
             <NumberField label="Hours" suffix="hours" disabled={!r.authorityDelay} value={keep.authorityDelay.hours} onChange={(n) => setValue('authorityDelay', 'hours', n)} />
           </RuleRow>
-          <RuleRow on={!!r.swapReturns} toggle={toggle('swapReturns')} title="Swap proceeds must come back" help="For contracts you list as swaps: checked against the simulated balance changes.">
+          <RuleRow on={!!r.swapReturns} toggle={toggle('swapReturns')} title="Swap proceeds must come back" help="For contracts you list as swaps: checked against the simulated balance changes. The share a swap may lose counts toward the outflow limit.">
             <span>at least</span>
             <NumberField label="Percent" suffix="%" disabled={!r.swapReturns} value={keep.swapReturns.minReturnPct} onChange={(n) => setValue('swapReturns', 'minReturnPct', n)} />
           </RuleRow>

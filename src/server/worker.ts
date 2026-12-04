@@ -40,6 +40,8 @@ interface TxRow {
   safe_tx_hash: Hex;
   nonce: number;
   tx: SafeTxJson;
+  /** Owner signatures the Safe Transaction Service holds for it. */
+  confirmations: number;
   decision: string | null;
   result: ActionResult | null;
   first_seen: ActionResult['firstSeen'];
@@ -62,6 +64,8 @@ export interface WorkerConfig {
 const MINUTE = 60_000;
 /** How long a passed transaction with no reported execution is looked up again. */
 const SETTLE_MINUTES = 15;
+/** An approval this close to expiring is renewed, so that the owners never find it lapsed. */
+const RENEW_MINUTES = 10;
 
 export class Worker {
   private priorCache = new Map<string, { at: number; value: Awaited<ReturnType<SafeService['priorPayment']>> }>();
@@ -134,7 +138,13 @@ export class Worker {
     const live = new Set<string>();
     for (const p of pending) {
       // Record only proposals whose fields really hash to what the service says.
-      if (safeTxHash(safe.chain_id, safe.address, txFromJson(p.tx)) !== p.safeTxHash.toLowerCase()) continue;
+      let hash: Hex;
+      try {
+        hash = safeTxHash(safe.chain_id, safe.address, txFromJson(p.tx));
+      } catch {
+        continue; // one unreadable proposal must not stop the rest from being checked
+      }
+      if (hash !== p.safeTxHash.toLowerCase()) continue;
       live.add(p.safeTxHash.toLowerCase());
       await this.db.query(
         `insert into transactions (safe_id, safe_tx_hash, nonce, tx, proposed_at, confirmations)
@@ -178,7 +188,7 @@ export class Worker {
     }
 
     const front = queued.filter((t) => t.nonce === nonce && live.has(t.safe_tx_hash));
-    const due = front.filter((t) => this.isDue(t, safe));
+    const due = front.filter((t) => this.isDue(t, safe, state.threshold));
     if (due.length) {
       const windowHours = safe.policy.rules.outflowLimit?.windowHours ?? 24;
       const history = (await this.sts.executedSince(safe.chain_id, safe.address, new Date(Date.now() - (windowHours + 2) * 60 * MINUTE)))
@@ -194,10 +204,10 @@ export class Worker {
         [safe.id, nonce],
       );
       for (const t of rows) {
-        const sig = t.result?.approval?.signature;
-        if (!sig) continue;
+        const approval = t.result?.approval;
+        if (!approval) continue;
         try {
-          const tx = await this.chainView.relayApproval(safe.chain_id, guard, safe.address, t.safe_tx_hash, sig);
+          const tx = await this.chainView.relayApproval(safe.chain_id, guard, safe.address, t.safe_tx_hash, approval.validUntil, approval.signature);
           await this.db.query('update transactions set approval_tx = $2, approval_error = null where id = $1', [t.id, tx]);
           console.log(`${safe.address} nonce ${t.nonce}: approval relayed (${tx})`);
         } catch (e) {
@@ -208,12 +218,18 @@ export class Worker {
     }
   }
 
-  private isDue(t: TxRow, safe: SafeRow): boolean {
+  private isDue(t: TxRow, safe: SafeRow, threshold: number): boolean {
     if (!t.evaluated_at) return true;
     if (t.policy_hash !== safe.policy_hash) return true;
     const age = Date.now() - t.evaluated_at.getTime();
     if (t.eval_error) return age > MINUTE;
-    if (t.decision === 'sign') return false;
+    if (t.decision === 'sign') {
+      // An approval lapses. It is renewed, at the relayer's expense, only for a transaction that
+      // could execute soon: one signature short at most, since the last owner signs as they execute.
+      const until = t.result?.approval?.validUntil;
+      if (!until || until * 1000 - Date.now() > RENEW_MINUTES * MINUTE) return false;
+      return t.confirmations >= threshold - 1;
+    }
     // Refused only because something could not be established yet (the Safe service lagging the
     // chain, usually): try again soon.
     if (t.result?.verdict.reasons.some((r) => r.rule === 'facts')) return age > MINUTE / 2;
@@ -260,7 +276,7 @@ export class Worker {
       const decision = result.verdict.decision;
       await this.db.query(
         `update transactions set decision = $2, result = $3, first_seen = coalesce(first_seen, $4), policy_hash = $5,
-                evaluated_at = now(), eval_error = null where id = $1`,
+                evaluated_at = now(), eval_error = null, approval_tx = null where id = $1`,
         [t.id, decision, JSON.stringify(result), result.firstSeen ? JSON.stringify(result.firstSeen) : null, safe.policy_hash],
       );
       console.log(`${chain(safe.chain_id).name} ${safe.address} nonce ${t.nonce}: ${decision}`);

@@ -9,7 +9,7 @@ import { collectFacts } from '../facts/collect.js';
 import { providersFor, type RpcKeys } from '../facts/rpc.js';
 import { policyHash, txFromJson } from '../policy/canonical.js';
 import { decodeEffects } from '../policy/decode.js';
-import { evaluate } from '../policy/evaluate.js';
+import { declaredOutflow, evaluate } from '../policy/evaluate.js';
 import { validatePolicy } from '../policy/validate.js';
 import type { Address, Hex, Policy, Reason, SafeTxJson, Verdict } from '../policy/types.js';
 import {
@@ -20,6 +20,14 @@ import {
   receiptDomain,
   safeTxHash,
 } from '../safe/hash.js';
+
+/**
+ * How long an approval stays good, in seconds. It is a judgement of the chain as it stood, so it
+ * does not keep: a swap is only as fair as the market it was simulated in, and an hour is long
+ * enough to execute one. Anything else has a day. The same transaction can be approved again.
+ */
+const APPROVAL_SECONDS = 24 * 3600;
+const SWAP_APPROVAL_SECONDS = 3600;
 
 declare const Lit: { Actions: { getLitActionPrivateKey(): Promise<string> } };
 
@@ -59,7 +67,7 @@ export interface ActionResult {
   verdict: Verdict;
   effects: unknown[];
   /** Present only when the decision is "sign" and the guard names this key as co-signer. */
-  approval: { signature: Hex } | null;
+  approval: { signature: Hex; validUntil: number } | null;
   /** Issued the first time a held transaction is seen. Pass it back on later calls. */
   firstSeen: { seenAt: number; signature: Hex } | null;
   /** The enclave's signature over the verdict, so a report can be shown to be genuine. */
@@ -152,12 +160,15 @@ export async function run(config: ActionConfig, params: ActionParams): Promise<A
 
   let approval: ActionResult['approval'] = null;
   if (verdict.decision === 'sign' && bound && !single && config.guard) {
+    const isSwap = declaredOutflow(policy, effects, facts.prices).isSwap;
+    const validUntil = facts.now + (isSwap ? SWAP_APPROVAL_SECONDS : APPROVAL_SECONDS);
     approval = {
+      validUntil,
       signature: await account.signTypedData({
         domain: guardDomain(chainId, config.guard),
         types: APPROVAL_TYPES,
         primaryType: 'Approval',
-        message: { safe, safeTxHash: hash },
+        message: { safe, safeTxHash: hash, validUntil: BigInt(validUntil) },
       }),
     };
   }

@@ -59,7 +59,7 @@ const factoryAbi = parseAbi([
 ]);
 const guardAbi = parseAbi([
   'function setup(address cosigner, bytes32 policyHash, uint32 exitDelay)',
-  'function approve(address safe, bytes32 safeTxHash, bytes signature)',
+  'function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes signature)',
   'function enforcing(address safe) view returns (bool)',
 ]);
 
@@ -203,7 +203,7 @@ test('enforce mode: only what the policy allows can leave the Safe', { skip: !re
   assert.equal(ok.verdict.decision, 'sign');
   assert.equal(ok.enforcing, true);
   assert.ok(ok.approval, 'an approval is issued');
-  await wallet.writeContract({ address: guard, abi: guardAbi, functionName: 'approve', args: [safe, ok.safeTxHash, ok.approval!.signature] });
+  await wallet.writeContract({ address: guard, abi: guardAbi, functionName: 'approve', args: [safe, ok.safeTxHash, BigInt(ok.approval!.validUntil), ok.approval!.signature] });
   await execute(payment);
   assert.equal(await pub.getBalance({ address: VENDOR }), parseEther('10'));
 
@@ -246,7 +246,7 @@ test('enforce mode: only what the policy allows can leave the Safe', { skip: !re
   // More than a day has passed, so the 10 ETH payment has left the window and its nonce with it.
   const released = await ask(toStranger, { firstSeen: held.firstSeen });
   assert.equal(released.verdict.decision, 'sign');
-  await wallet.writeContract({ address: guard, abi: guardAbi, functionName: 'approve', args: [safe, released.safeTxHash, released.approval!.signature] });
+  await wallet.writeContract({ address: guard, abi: guardAbi, functionName: 'approve', args: [safe, released.safeTxHash, BigInt(released.approval!.validUntil), released.approval!.signature] });
   await execute(toStranger);
   assert.equal(await pub.getBalance({ address: STRANGER }), parseEther('1'));
 
@@ -256,4 +256,18 @@ test('enforce mode: only what the policy allows can leave the Safe', { skip: !re
   assert.equal(r6.verdict.decision, 'hold');
   assert.equal(r6.approval, null);
   await assert.rejects(execute(remove));
+
+  // 7. An approval does not keep. Left unused for a day it lapses, and a fresh one is needed.
+  const late = safeTx({ to: VENDOR, value: parseEther('1') }, await nonce());
+  const first = await ask(late);
+  const relay = (r: typeof first) =>
+    wallet.writeContract({ address: guard, abi: guardAbi, functionName: 'approve', args: [safe, r.safeTxHash, BigInt(r.approval!.validUntil), r.approval!.signature] });
+  await pub.waitForTransactionReceipt({ hash: await relay(first) });
+  await testClient.increaseTime({ seconds: 25 * 3600 });
+  await testClient.mine({ blocks: 1 });
+  await assert.rejects(execute(late), 'the approval has lapsed');
+  const again = await ask(late);
+  assert.ok(again.approval!.validUntil > first.approval!.validUntil);
+  await pub.waitForTransactionReceipt({ hash: await relay(again) });
+  await execute(late);
 });

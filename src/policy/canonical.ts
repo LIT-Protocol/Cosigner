@@ -35,10 +35,16 @@ export function txToJson(tx: SafeTx): SafeTxJson {
 export function txFromJson(j: SafeTxJson): SafeTx {
   const op = Number(j.operation);
   if (op !== 0 && op !== 1) throw new Error('operation must be 0 or 1');
+  const data = j.data || '0x';
+  // Whole bytes only. Anything else has no one reading as call data.
+  if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) throw new Error('data is not hex bytes');
+  for (const a of [j.to, j.gasToken, j.refundReceiver]) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(a)) throw new Error('not an address');
+  }
   return {
     to: j.to.toLowerCase() as Address,
     value: BigInt(j.value),
-    data: (j.data || '0x') as Hex,
+    data: data as Hex,
     operation: op,
     safeTxGas: BigInt(j.safeTxGas),
     baseGas: BigInt(j.baseGas),

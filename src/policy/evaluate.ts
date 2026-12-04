@@ -1,4 +1,4 @@
-import { MULTISEND_CALL_ONLY } from './decode.js';
+import { PERMIT2 } from './decode.js';
 import type { Effect, Facts, Policy, Reason, SafeTx, Verdict } from './types.js';
 
 const lc = (a: string) => a.toLowerCase();
@@ -18,6 +18,104 @@ function toUnits(amount: bigint, decimals: number): number {
   const base = 10n ** BigInt(decimals);
   const n = Number(abs / base) + Number(abs % base) / Number(base);
   return neg ? -n : n;
+}
+
+/** What a transaction's call data says it spends, before anything is known of how it executes. */
+export interface DeclaredOutflow {
+  /** True when the transaction calls a contract listed as `swap`. */
+  isSwap: boolean;
+  /** USD of token transfers. */
+  transfersUsd: number;
+  /** USD of token allowances granted to spenders the policy does not exempt. */
+  approvalsUsd: number;
+  /** Native value sent, in wei, and the part of it attached to calls into swap contracts. */
+  nativeWei: bigint;
+  nativeToSwapWei: bigint;
+}
+
+/**
+ * Adds up the spending a transaction declares. The same sum is used for the transaction being
+ * judged and for each one already executed inside the outflow window, so the two cannot disagree
+ * about what counts. `refuse` is told about anything that cannot be priced.
+ */
+export function declaredOutflow(
+  policy: Policy,
+  effects: Effect[],
+  prices: Facts['prices'],
+  refuse: (message: string) => void = () => {},
+): DeclaredOutflow {
+  const tokens = new Map(policy.tokens.map((t) => [lc(t.address), t]));
+  const allow = new Map(policy.allowlist.map((a) => [lc(a.address), a]));
+  const priced = policy.rules.outflowLimit !== null || policy.rules.confirmAbove !== null;
+  const swapTargets = new Set<string>();
+  for (const e of effects) {
+    if (e.kind === 'call' && allow.get(lc(e.to))?.role === 'swap') swapTargets.add(lc(e.to));
+  }
+  const out: DeclaredOutflow = {
+    isSwap: swapTargets.size > 0,
+    transfersUsd: 0,
+    approvalsUsd: 0,
+    nativeWei: 0n,
+    nativeToSwapWei: 0n,
+  };
+  for (const e of effects) {
+    if (e.kind === 'call' && swapTargets.has(lc(e.to))) out.nativeToSwapWei += e.value;
+    if (e.kind === 'nativeTransfer') {
+      if (prices.native === undefined) {
+        if (priced) refuse(`No price for ${policy.native.symbol}, so the amount cannot be checked.`);
+      } else out.nativeWei += e.amount;
+    } else if (e.kind === 'erc20Transfer' || e.kind === 'erc20Approve') {
+      if (e.kind === 'erc20Approve') {
+        // An allowance is not spending when it goes to a contract the policy trusts to be called:
+        // in a swap, the contracts doing the swap; otherwise any listed contract. An address listed
+        // only to be paid gets no such pass, since an allowance is a payment it collects later.
+        const spender = lc(e.spender);
+        const role = allow.get(spender)?.role;
+        if (out.isSwap ? swapTargets.has(spender) : role === 'contract' || role === 'swap') continue;
+        // Permit2 only relays: who may spend through it is a separate approval, read on its own.
+        if (spender === PERMIT2 && allow.has(PERMIT2)) continue;
+      }
+      if (e.kind === 'erc20Approve' && e.amount === 0n) continue;
+      const t = tokens.get(lc(e.token));
+      const p = prices[lc(e.token)];
+      if (!t || p === undefined) {
+        if (priced) refuse(`Token ${short(e.token)} is not in your policy, so the amount cannot be checked.`);
+        continue;
+      }
+      if (e.kind === 'erc20Approve' && e.amount >= UNLIMITED) {
+        refuse(`Unlimited ${t.symbol} approval for ${short(e.spender)} exceeds the spending policy.`);
+        continue;
+      }
+      const usd = toUnits(e.amount, t.decimals) * p;
+      if (e.kind === 'erc20Approve') out.approvalsUsd += usd;
+      else out.transfersUsd += usd;
+    }
+  }
+  return out;
+}
+
+/**
+ * The USD a transaction moves out of the Safe: what it declares, set against what was seen to
+ * leave and arrive when it ran (in simulation, or on-chain). Null when it was not seen to run.
+ */
+export function outflowOf(
+  policy: Policy,
+  d: DeclaredOutflow,
+  nativePrice: number,
+  seen: { out: number; in: number } | null,
+): number {
+  if (d.isSwap && seen) {
+    // The decoder also emits a transfer for native value attached to a router call.
+    // All other explicit payments remain a floor on the observed balance loss.
+    const nativePayments = toUnits(d.nativeWei - d.nativeToSwapWei, 18) * nativePrice;
+    // A simulated swap says what the market would give now, not what it will give when the
+    // transaction lands. So the share of a swap the policy is prepared to lose is counted as spent
+    // whatever the simulation shows, and the outflow limit therefore bounds how much can be put
+    // through swaps at all.
+    const atRisk = policy.rules.swapReturns ? (seen.out * (100 - policy.rules.swapReturns.minReturnPct)) / 100 : 0;
+    return d.approvalsUsd + Math.max(0, d.transfersUsd + nativePayments, seen.out - seen.in, atRisk);
+  }
+  return Math.max(d.transfersUsd + toUnits(d.nativeWei, 18) * nativePrice + d.approvalsUsd, seen?.out ?? 0);
 }
 
 /**
@@ -60,7 +158,7 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
   const tokens = new Map(policy.tokens.map((t) => [lc(t.address), t]));
   const allow = new Map(policy.allowlist.map((a) => [lc(a.address), a]));
   const history = new Set(facts.knownRecipients.map(lc));
-  const delegateOk = new Set([...MULTISEND_CALL_ONLY, ...policy.delegatecallTargets.map(lc)]);
+  const delegateOk = new Set(policy.delegatecallTargets.map(lc));
   const label = (addr: string) => {
     const a = allow.get(lc(addr));
     return a ? `${a.label} (${short(addr)})` : short(addr);
@@ -68,6 +166,10 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
 
   // ---- DELEGATECALL
   for (const e of effects) {
+    if (e.kind === 'undecodable') {
+      // Never a matter of policy: what cannot be read cannot be checked against any rule.
+      refuse('delegatecall', `The batch sent to ${short(e.to)} could not be read in full, so nothing in it can be checked.`);
+    }
     if (e.kind !== 'delegatecall') continue;
     if (delegateOk.has(lc(e.to))) {
       ok('delegatecall', `DELEGATECALL to ${label(e.to)}, which is on your list.`);
@@ -97,6 +199,8 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
   const counterparties = new Map<string, string>();
   for (const e of effects) {
     if (e.kind === 'nativeTransfer' || e.kind === 'erc20Transfer') counterparties.set(lc(e.to), 'Payment to');
+    // Taking an allowance away gives the spender nothing, and must never wait.
+    else if (e.kind === 'erc20Approve' && e.amount === 0n) continue;
     else if (e.kind === 'erc20Approve') counterparties.set(lc(e.spender), 'Token approval for');
     else if (e.kind === 'call') counterparties.set(lc(e.to), 'Call to');
   }
@@ -113,46 +217,8 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
   }
 
   // ---- value leaving the Safe
-  const priced = policy.rules.outflowLimit !== null || policy.rules.confirmAbove !== null;
-  const swapTargets = new Set<string>();
-  for (const e of effects) {
-    if (e.kind === 'call' && allow.get(lc(e.to))?.role === 'swap') swapTargets.add(lc(e.to));
-  }
-  const isSwap = swapTargets.size > 0;
-  let transferOut = 0;
-  let approvalOut = 0;
-  let nativeOut = 0n;
-  let nativeSwapValue = 0n;
-  for (const e of effects) {
-    if (e.kind === 'call' && swapTargets.has(lc(e.to))) nativeSwapValue += e.value;
-    if (e.kind === 'nativeTransfer') {
-      const p = facts.prices.native;
-      if (p === undefined) {
-        if (priced) refuse('outflowLimit', `No price for ${policy.native.symbol}, so the amount cannot be checked.`);
-      } else nativeOut += e.amount;
-    } else if (e.kind === 'erc20Transfer' || e.kind === 'erc20Approve') {
-      if (e.kind === 'erc20Approve') {
-        const spender = lc(e.spender);
-        if (isSwap ? swapTargets.has(spender) : allow.has(spender)) continue;
-      }
-      if (e.kind === 'erc20Approve' && e.amount === 0n) continue;
-      const t = tokens.get(lc(e.token));
-      const p = facts.prices[lc(e.token)];
-      if (!t || p === undefined) {
-        if (priced) {
-          refuse('outflowLimit', `Token ${short(e.token)} is not in your policy, so the amount cannot be checked.`);
-        }
-        continue;
-      }
-      if (e.kind === 'erc20Approve' && e.amount >= UNLIMITED) {
-        refuse('outflowLimit', `Unlimited ${t.symbol} approval for ${short(e.spender)} exceeds the spending policy.`);
-        continue;
-      }
-      const usd = toUnits(e.amount, t.decimals) * p;
-      if (e.kind === 'erc20Approve') approvalOut += usd;
-      else transferOut += usd;
-    }
-  }
+  const declared = declaredOutflow(policy, effects, facts.prices, (message) => refuse('outflowLimit', message));
+  const isSwap = declared.isSwap;
 
   // What the simulation saw leave and arrive, for the assets the policy can price.
   let simOut = 0;
@@ -169,13 +235,7 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
     if (!facts.sim.ok) refuse('simulation', 'The transaction would fail if executed now.');
   }
 
-  // The decoder also emits a transfer for native value attached to a router call.
-  // All other explicit payments remain a floor on the simulated balance loss.
-  const nativePrice = facts.prices.native ?? 0;
-  const nativePayments = toUnits(nativeOut - nativeSwapValue, 18) * nativePrice;
-  const outflowUsd = isSwap && facts.sim
-    ? approvalOut + Math.max(0, transferOut + nativePayments, simOut - simIn)
-    : Math.max(transferOut + toUnits(nativeOut, 18) * nativePrice + approvalOut, simOut);
+  const outflowUsd = outflowOf(policy, declared, facts.prices.native ?? 0, facts.sim ? { out: simOut, in: simIn } : null);
 
   if (isSwap && policy.rules.swapReturns) {
     const pct = policy.rules.swapReturns.minReturnPct;
@@ -194,7 +254,9 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
   if (policy.rules.outflowLimit) {
     const { usd, windowHours } = policy.rules.outflowLimit;
     const total = facts.outflowUsdInWindow + outflowUsd;
-    if (total > usd) {
+    // A transaction that moves nothing out is not what a spending limit is for, whatever has
+    // already been spent: it may be the one that cancels a payment or takes an allowance away.
+    if (outflowUsd > 0 && total > usd) {
       refuse(
         'outflowLimit',
         `${windowHours}-hour outflow would be ${formatUsd(total)}, over your ${formatUsd(usd)} limit.`,

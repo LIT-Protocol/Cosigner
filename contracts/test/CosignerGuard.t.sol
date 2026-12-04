@@ -28,6 +28,7 @@ contract CosignerGuardTest is Test {
     uint256[] ownerKeys;
     address[] owners;
     uint256 cosignerKey = 0xC051;
+    uint64 constant UNTIL = 1 days;
     address cosigner;
     address recipient = address(0xBEEF);
     bytes32 constant POLICY = keccak256("policy-v1");
@@ -91,8 +92,46 @@ contract CosignerGuardTest is Test {
     }
 
     function _approve(bytes32 txHash, uint256 key) internal {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, guard.approvalDigest(address(safe), txHash));
-        guard.approve(address(safe), txHash, abi.encodePacked(r, s, v));
+        _approveUntil(txHash, key, uint64(block.timestamp + 1 hours));
+    }
+
+    function _approveUntil(bytes32 txHash, uint256 key, uint64 until) internal {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, guard.approvalDigest(address(safe), txHash, until));
+        guard.approve(address(safe), txHash, until, abi.encodePacked(r, s, v));
+    }
+
+    function test_approvalExpires() public {
+        bytes32 txHash = _hash(recipient, 1 ether, "", 0);
+        uint64 until = uint64(block.timestamp + 1 hours);
+        _approveUntil(txHash, cosignerKey, until);
+        vm.warp(until + 1);
+        _execReverts(recipient, 1 ether, "", 0, abi.encodeWithSelector(CosignerGuard.NotApproved.selector, txHash));
+        // A fresh approval of the same transaction makes it executable again.
+        _approveUntil(txHash, cosignerKey, until + 1 hours);
+        assertTrue(_exec(recipient, 1 ether, "", 0));
+    }
+
+    function test_approvalIsGoodThroughItsLastSecond() public {
+        uint64 until = uint64(block.timestamp + 1 hours);
+        _approveUntil(_hash(recipient, 1 ether, "", 0), cosignerKey, until);
+        vm.warp(until);
+        assertTrue(_exec(recipient, 1 ether, "", 0));
+    }
+
+    function test_olderApprovalCannotShortenANewerOne() public {
+        bytes32 txHash = _hash(recipient, 1 ether, "", 0);
+        uint64 later = uint64(block.timestamp + 2 hours);
+        _approveUntil(txHash, cosignerKey, later);
+        _approveUntil(txHash, cosignerKey, uint64(block.timestamp + 1 hours));
+        assertEq(guard.approvedUntil(address(safe), txHash), later);
+    }
+
+    function test_validUntilIsPartOfWhatIsSigned() public {
+        bytes32 txHash = _hash(recipient, 1 ether, "", 0);
+        uint64 until = uint64(block.timestamp + 1 hours);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(address(safe), txHash, until));
+        vm.expectRevert(CosignerGuard.BadSignature.selector);
+        guard.approve(address(safe), txHash, until + 365 days, abi.encodePacked(r, s, v));
     }
 
     // ------------------------------------------------------------------ approval gate
@@ -120,9 +159,9 @@ contract CosignerGuardTest is Test {
 
     function test_rejectsApprovalFromWrongKey() public {
         bytes32 txHash = _hash(recipient, 1 ether, "", 0);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ownerKeys[0], guard.approvalDigest(address(safe), txHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ownerKeys[0], guard.approvalDigest(address(safe), txHash, UNTIL));
         vm.expectRevert(CosignerGuard.BadSignature.selector);
-        guard.approve(address(safe), txHash, abi.encodePacked(r, s, v));
+        guard.approve(address(safe), txHash, UNTIL, abi.encodePacked(r, s, v));
     }
 
     function test_rejectsRawSafeTxHashSignature() public {
@@ -130,16 +169,16 @@ contract CosignerGuardTest is Test {
         bytes32 txHash = _hash(recipient, 1 ether, "", 0);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, txHash);
         vm.expectRevert(CosignerGuard.BadSignature.selector);
-        guard.approve(address(safe), txHash, abi.encodePacked(r, s, v));
+        guard.approve(address(safe), txHash, UNTIL, abi.encodePacked(r, s, v));
     }
 
     function test_rejectsMalleableSignature() public {
         bytes32 txHash = _hash(recipient, 1 ether, "", 0);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(address(safe), txHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(address(safe), txHash, UNTIL));
         uint256 n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
         bytes memory flipped = abi.encodePacked(r, bytes32(n - uint256(s)), v == 27 ? uint8(28) : uint8(27));
         vm.expectRevert(CosignerGuard.BadSignature.selector);
-        guard.approve(address(safe), txHash, flipped);
+        guard.approve(address(safe), txHash, UNTIL, flipped);
     }
 
     function test_approvalForAnotherSafeDoesNotCount() public {
@@ -147,8 +186,8 @@ contract CosignerGuardTest is Test {
         address other = address(0x5AFE);
         vm.prank(other);
         guard.setup(cosigner, POLICY, 7 days);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(other, txHash));
-        guard.approve(other, txHash, abi.encodePacked(r, s, v));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(other, txHash, UNTIL));
+        guard.approve(other, txHash, UNTIL, abi.encodePacked(r, s, v));
         _execReverts(recipient, 1 ether, "", 0, "");
     }
 

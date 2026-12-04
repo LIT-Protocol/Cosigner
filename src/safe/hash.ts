@@ -30,6 +30,7 @@ export const APPROVAL_TYPES = {
   Approval: [
     { name: 'safe', type: 'address' },
     { name: 'safeTxHash', type: 'bytes32' },
+    { name: 'validUntil', type: 'uint64' },
   ],
 } as const;
 

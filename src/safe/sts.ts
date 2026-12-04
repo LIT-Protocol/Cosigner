@@ -91,7 +91,8 @@ export class SafeService {
   ): Promise<{ recipient: Address; txHash: Hex; tx?: SafeTxJson } | null> {
     const j = await this.get(chainId, `/v1/safes/${getAddress(safe)}/transfers/?to=${getAddress(recipient)}&limit=10`);
     const out = (j?.results ?? []).filter((t: any) => t.from?.toLowerCase() === safe.toLowerCase() && t.transactionHash);
-    const erc20 = out.find((t: any) => t.type === 'ERC20_TRANSFER');
+    // The co-signer only accepts a transfer that moved something.
+    const erc20 = out.find((t: any) => t.type === 'ERC20_TRANSFER' && t.value !== '0');
     if (erc20) return { recipient, txHash: erc20.transactionHash };
     const ether = out.find((t: any) => t.type === 'ETHER_TRANSFER');
     if (!ether) return null;

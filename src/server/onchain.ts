@@ -9,8 +9,8 @@ import type { Address, Hex } from '../policy/types.js';
 export const guardAbi = parseAbi([
   'struct Config { address cosigner; uint32 exitDelay; uint64 disableAt; bytes32 policyHash; }',
   'function config(address safe) view returns (Config)',
-  'function approved(address safe, bytes32 safeTxHash) view returns (bool)',
-  'function approve(address safe, bytes32 safeTxHash, bytes signature)',
+  'function approvedUntil(address safe, bytes32 safeTxHash) view returns (uint64)',
+  'function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes signature)',
   'function setup(address cosigner, bytes32 policyHash, uint32 exitDelay)',
   'function setPolicyHash(bytes32 policyHash)',
   'function setCosigner(address cosigner)',
@@ -102,10 +102,11 @@ export class Onchain {
   }
 
   /** Posts the co-signer's approval to the guard, unless it is already there. Returns the tx hash. */
-  async relayApproval(chainId: number, guard: Address, safe: Address, safeTxHash: Hex, signature: Hex): Promise<Hex | 'already'> {
+  async relayApproval(chainId: number, guard: Address, safe: Address, safeTxHash: Hex, validUntil: number, signature: Hex): Promise<Hex | 'already'> {
     if (!this.relayerKey) throw new Error('no relayer key configured');
     const c = this.client(chainId);
-    if (await c.readContract({ address: guard, abi: guardAbi, functionName: 'approved', args: [safe, safeTxHash] })) return 'already';
+    const onchain = await c.readContract({ address: guard, abi: guardAbi, functionName: 'approvedUntil', args: [safe, safeTxHash] });
+    if (onchain >= BigInt(validUntil)) return 'already';
     const info = chain(chainId);
     const wallet = createWalletClient({
       account: privateKeyToAccount(this.relayerKey),
@@ -114,7 +115,7 @@ export class Onchain {
     });
     const hash = await wallet.sendTransaction({
       to: guard,
-      data: encodeFunctionData({ abi: guardAbi, functionName: 'approve', args: [safe, safeTxHash, signature] }),
+      data: encodeFunctionData({ abi: guardAbi, functionName: 'approve', args: [safe, safeTxHash, BigInt(validUntil), signature] }),
     });
     const receipt = await c.waitForTransactionReceipt({ hash, timeout: 120_000 });
     if (receipt.status !== 'success') throw new Error(`approval transaction ${hash} reverted`);

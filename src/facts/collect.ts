@@ -2,6 +2,7 @@ import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, keccak256
 import { network } from './networks.js';
 import { SIM_HELPER_CODE } from '../generated/contracts.js';
 import { decodeEffects } from '../policy/decode.js';
+import { declaredOutflow, outflowOf } from '../policy/evaluate.js';
 import type { Address, Effect, Facts, Hex, Policy, SafeTx } from '../policy/types.js';
 import { safeTxHash } from '../safe/hash.js';
 import { commonBlock, quorumBatch, type Provider, type RpcCall } from './rpc.js';
@@ -15,6 +16,8 @@ export const GUARD_SLOT = '0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const EXECUTION_SUCCESS_TOPIC = '0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e';
 const EXECUTION_FAILURE_TOPIC = '0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23';
+/** SafeReceived(address indexed sender, uint256 value): the Safe's own record of native value arriving. */
+const SAFE_RECEIVED_TOPIC = '0x3d0ce9bfc3ed7d6862dbb28b2dea94561fe714a1b4d019aa8af39730d1ad7c3d';
 /** Most receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
 const MAX_RECEIPTS = 40;
 /** A price older than this is treated as missing. Chainlink stablecoin feeds beat once a day. */
@@ -319,10 +322,28 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     }
     return out;
   };
-  const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) =>
+  const transfers = (rc: NonNullable<ReturnType<typeof receipt>>, side: 1 | 2) =>
     rc.logs.filter(
-      (l) => tokenInfo.has(l.address) && l.topics.length === 3 && l.topics[0] === TRANSFER_TOPIC && l.topics[1] === safeTopic,
+      (l) => tokenInfo.has(l.address) && l.topics.length === 3 && l.topics[0] === TRANSFER_TOPIC && l.topics[side] === safeTopic,
     );
+  const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) => transfers(rc, 1);
+  /** USD of the policy's tokens a receipt shows leaving the Safe (side 1) or arriving (side 2). */
+  const tokenUsd = (rc: NonNullable<ReturnType<typeof receipt>>, side: 1 | 2) => {
+    let usd = 0;
+    for (const l of transfers(rc, side)) {
+      const p = prices[l.address];
+      if (p !== undefined) usd += (Number(BigInt(l.data)) / 10 ** tokenInfo.get(l.address)!.decimals) * p;
+    }
+    return usd;
+  };
+  /** USD of native value a receipt shows the Safe receiving. */
+  const nativeInUsd = (rc: NonNullable<ReturnType<typeof receipt>>) => {
+    let wei = 0n;
+    for (const l of rc.logs) {
+      if (l.address === lc(safe) && l.topics[0] === SAFE_RECEIVED_TOPIC && l.data.length === 66) wei += BigInt(l.data);
+    }
+    return prices.native === undefined ? 0 : (Number(wei) / 1e18) * prices.native;
+  };
 
   // Outflow in the window: every transaction the Safe executed since the window opened.
   let outflowUsdInWindow = 0;
@@ -340,19 +361,19 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
         continue;
       }
       if (!ok) continue; // executed and failed: nothing moved
-      if (!counted.has(lc(h.executionTxHash))) {
-        counted.add(lc(h.executionTxHash));
-        for (const l of paidTo(rc)) {
-          const t = tokenInfo.get(l.address)!;
-          const p = prices[l.address];
-          if (p !== undefined) outflowUsdInWindow += (Number(BigInt(l.data)) / 10 ** t.decimals) * p;
-        }
-      }
-      for (const e of decodeEffects(h.tx, { safe, guard: input.guard })) {
-        if (e.kind === 'nativeTransfer' && prices.native !== undefined) {
-          outflowUsdInWindow += (Number(e.amount) / 1e18) * prices.native;
-        }
-      }
+      // Counted by the same sum as the transaction being judged, with the receipt standing in for
+      // the simulation. So an allowance granted earlier in the window still counts against the
+      // limit, and a swap counts for what it lost, not for everything that passed through it.
+      const declared = declaredOutflow(policy, decodeEffects(h.tx, { safe, guard: input.guard }), prices);
+      const nativePrice = prices.native ?? 0;
+      const nativeOutUsd = (Number(declared.nativeWei) / 1e18) * nativePrice;
+      // One on-chain transaction can execute several of the Safe's. Its logs are counted once.
+      const first = !counted.has(lc(h.executionTxHash));
+      counted.add(lc(h.executionTxHash));
+      const seen = first
+        ? { out: tokenUsd(rc, 1) + nativeOutUsd, in: tokenUsd(rc, 2) + nativeInUsd(rc) }
+        : { out: nativeOutUsd, in: 0 };
+      outflowUsdInWindow += outflowOf(policy, declared, nativePrice, seen);
     }
   }
 
@@ -362,7 +383,10 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     const rc = receipt(p.txHash);
     if (!rc) continue;
     const who = lc(p.recipient);
-    if (paidTo(rc).some((l) => `0x${l.topics[2]!.slice(26)}` === who)) {
+    // A payment is tokens actually moving, in a transaction the Safe itself executed. Anyone can
+    // make a token log a zero-value transfer from the Safe to an address of their choosing.
+    const executed = [...executedIn(rc).values()].some(Boolean);
+    if (executed && paidTo(rc).some((l) => `0x${l.topics[2]!.slice(26)}` === who && BigInt(l.data) > 0n)) {
       known.add(who);
     } else if (p.tx && executedIn(rc).get(lc(safeTxHash(chainId, safe, p.tx))) === true) {
       const paid = decodeEffects(p.tx, { safe, guard: input.guard }).some(

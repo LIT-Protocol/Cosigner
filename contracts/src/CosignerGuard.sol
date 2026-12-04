@@ -43,20 +43,23 @@ contract CosignerGuard {
 
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
-    bytes32 public constant APPROVAL_TYPEHASH = keccak256("Approval(address safe,bytes32 safeTxHash)");
+    bytes32 public constant APPROVAL_TYPEHASH =
+        keccak256("Approval(address safe,bytes32 safeTxHash,uint64 validUntil)");
     // keccak256("SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)")
     bytes32 private constant SAFE_TX_TYPEHASH = 0xbb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8;
     uint256 private constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     mapping(address safe => Config) private _config;
-    mapping(address safe => mapping(bytes32 safeTxHash => bool)) public approved;
+    /// @notice The last second at which each approved Safe transaction may still execute. An
+    ///         approval is a judgement made against the chain as it stood, so it does not keep.
+    mapping(address safe => mapping(bytes32 safeTxHash => uint64)) public approvedUntil;
 
     event Setup(address indexed safe, address indexed cosigner, bytes32 policyHash, uint32 exitDelay);
     event CosignerChanged(address indexed safe, address indexed cosigner);
     event PolicyChanged(address indexed safe, bytes32 policyHash);
     event DisableScheduled(address indexed safe, uint64 disableAt);
     event DisableCancelled(address indexed safe);
-    event Approved(address indexed safe, bytes32 indexed safeTxHash);
+    event Approved(address indexed safe, bytes32 indexed safeTxHash, uint64 validUntil);
 
     error AlreadySetUp();
     error NotSetUp();
@@ -115,18 +118,25 @@ contract CosignerGuard {
     // ---------------------------------------------------------------- approvals, callable by anyone
 
     /// @notice Records the co-signer's approval of one Safe transaction hash. Anyone may relay it.
-    /// @param signature 65 bytes (r, s, v) over the EIP-712 `Approval(safe, safeTxHash)` digest.
-    function approve(address safe, bytes32 safeTxHash, bytes calldata signature) external {
+    /// @param validUntil The last second at which the transaction may execute under this approval.
+    /// @param signature 65 bytes (r, s, v) over the EIP-712 `Approval(safe, safeTxHash, validUntil)`
+    ///        digest.
+    function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes calldata signature) external {
         address cosigner = _config[safe].cosigner;
         if (cosigner == address(0)) revert NotSetUp();
-        if (_recover(approvalDigest(safe, safeTxHash), signature) != cosigner) revert BadSignature();
-        approved[safe][safeTxHash] = true;
-        emit Approved(safe, safeTxHash);
+        if (_recover(approvalDigest(safe, safeTxHash, validUntil), signature) != cosigner) revert BadSignature();
+        // Replaying an older approval cannot cut a newer one short.
+        if (validUntil > approvedUntil[safe][safeTxHash]) approvedUntil[safe][safeTxHash] = validUntil;
+        emit Approved(safe, safeTxHash, validUntil);
     }
 
-    function approvalDigest(address safe, bytes32 safeTxHash) public view returns (bytes32) {
+    function approvalDigest(address safe, bytes32 safeTxHash, uint64 validUntil) public view returns (bytes32) {
         return keccak256(
-            abi.encodePacked("\x19\x01", domainSeparator(), keccak256(abi.encode(APPROVAL_TYPEHASH, safe, safeTxHash)))
+            abi.encodePacked(
+                "\x19\x01",
+                domainSeparator(),
+                keccak256(abi.encode(APPROVAL_TYPEHASH, safe, safeTxHash, validUntil))
+            )
         );
     }
 
@@ -173,7 +183,8 @@ contract CosignerGuard {
         ) return;
 
         bytes32 safeTxHash = _safeTxHash(keccak256(data));
-        if (!approved[msg.sender][safeTxHash]) revert NotApproved(safeTxHash);
+        // Never approved reads as zero, which is always in the past.
+        if (block.timestamp > approvedUntil[msg.sender][safeTxHash]) revert NotApproved(safeTxHash);
     }
 
     function checkAfterExecution(bytes32, bool) external view {}
