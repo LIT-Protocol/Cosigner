@@ -139,6 +139,7 @@ function describe(e: any, s: any): string {
     case 'erc20Approve': return BigInt(e.amount) >= 1n << 128n ? `Let ${name(e.spender)} spend unlimited ${amount('0', e.token).split(' ').slice(1).join(' ')}` : `Let ${name(e.spender)} spend ${amount(e.amount, e.token)}`;
     case 'authority': return `Change control: ${e.action}`;
     case 'delegatecall': return `DELEGATECALL into ${name(e.to)}`;
+    case 'undecodable': return 'A batch that could not be read';
     case 'call': return `Call ${name(e.to)}${e.selector && e.selector !== '0x' ? ` (${e.selector})` : ''}`;
     default: return e.kind;
   }
@@ -206,6 +207,7 @@ function TxRow({ t, s }: { t: any; s: any }) {
       {t.approval_error && <ErrorText>Posting the approval on-chain failed and will be retried: {t.approval_error}</ErrorText>}
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
         {until && <span>Can be signed after {until.toLocaleString()}</span>}
+        {t.status === 'queued' && t.decision === 'sign' && t.result?.approval?.validUntil ? <span>Approved until {new Date(t.result.approval.validUntil * 1000).toLocaleString()}</span> : null}
         {v && v.outflowUsd > 0 ? <span>Moves {usd(v.outflowUsd)} out</span> : null}
         {t.approval_tx && t.approval_tx !== 'already' ? <a class={link} href={`${s.explorer}/tx/${t.approval_tx}`} target="_blank" rel="noopener">Approval<Icon name="external" class="size-3" /></a> : null}
         {t.execution_tx ? <a class={link} href={`${s.explorer}/tx/${t.execution_tx}`} target="_blank" rel="noopener">Execution<Icon name="external" class="size-3" /></a> : null}
@@ -325,7 +327,7 @@ function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
           <RuleRow on={!!r.authorityDelay} toggle={toggle('authorityDelay')} title="Delay changes of control" help="Owners, threshold, modules, the guard and the co-signer itself.">
             <NumberField label="Hours" suffix="hours" disabled={!r.authorityDelay} value={r.authorityDelay?.hours ?? keep.authorityDelay.hours} onChange={(n) => setValue('authorityDelay', 'hours', n)} />
           </RuleRow>
-          <RuleRow on={!!r.swapReturns} toggle={toggle('swapReturns')} title="Swap proceeds must come back" help="For contracts you list as swaps: checked against the simulated balance changes.">
+          <RuleRow on={!!r.swapReturns} toggle={toggle('swapReturns')} title="Swap proceeds must come back" help="For contracts you list as swaps: checked against the simulated balance changes. The share a swap may lose counts toward the outflow limit.">
             <span>at least</span>
             <NumberField label="Percent" suffix="%" disabled={!r.swapReturns} value={r.swapReturns?.minReturnPct ?? keep.swapReturns.minReturnPct} onChange={(n) => setValue('swapReturns', 'minReturnPct', n)} />
           </RuleRow>
@@ -573,6 +575,9 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
                 </p>
               </div>
             </div>
+            {(s.signatures === 'open' || s.signatures === 'unknown') && (
+              <Callout>This Safe can still sign messages off-chain, such as a token permit. Those never pass the guard, so the co-signer does not see them.</Callout>
+            )}
             <div class="flex flex-wrap items-center gap-3">{mode === 'exiting' ? open('cancel-exit', 'Cancel the exit', 'primary') : open('exit', 'Start leaving')}</div>
             <p class="text-[13px] text-muted">Starting an exit never needs the co-signer. We walk you through signing it in Safe.</p>
           </div>
@@ -623,6 +628,8 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   return (
     <>
       <Callout>The guard contract has not been audited. Do not turn enforcement on for a Safe that holds real funds yet.</Callout>
+      {s.signatures === 'open' && <Callout>While enforcement is on, this Safe cannot sign messages off-chain: CoW Swap orders, gasless permits, Snapshot votes and signing in to apps as the Safe. On-chain transactions are unaffected.</Callout>}
+      {s.signatures === 'unknown' && <Callout>This Safe uses a fallback handler we do not recognise, so we cannot stop it signing messages off-chain. A signed token permit would not pass the guard.</Callout>}
       {s.modules?.length > 0 && <Callout>This Safe has {s.modules.length} module{s.modules.length > 1 ? 's' : ''} enabled. On Safe versions before 1.5, modules can move funds without passing any guard. Review them first.</Callout>}
       <SafeGuide
         s={s}

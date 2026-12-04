@@ -96,6 +96,8 @@ test('collectFacts rejects spoofed zero-value and non-Safe-executed priorPayment
   const policy = defaultPolicy(1, SAFE);
   policy.native.price = { kind: 'fixed', usd: 3000 };
   policy.tokens = policy.tokens.map((t) => ({ ...t, price: { kind: 'fixed', usd: t.symbol === 'WETH' ? 3000 : 1 } }));
+  // Only a call to a contract the policy lists as a swap is set against what came back.
+  policy.allowlist = [{ address: '0x1111111254eeb25477b68fb85ed929f73a960582', label: '1inch', role: 'swap' }];
   const usdc = policy.tokens[0]!.address.toLowerCase() as Address;
   const weth = policy.tokens[2]!.address.toLowerCase() as Address;
 
@@ -151,7 +153,7 @@ test('collectFacts rejects spoofed zero-value and non-Safe-executed priorPayment
         { address: usdc, topics: [TRANSFER_TOPIC, pad(SAFE), pad(STRANGER)], data: pad(toHex(100n)) },
       ],
     },
-    // Fair historical swap: 300,000 USDC out, 100 WETH ($300,000) in -> $0 net outflow.
+    // Fair historical swap: 300,000 USDC out, 100 WETH ($300,000) in -> nothing lost.
     [swapExecHash]: {
       status: '0x1',
       blockNumber: toHex(97n),
@@ -216,7 +218,7 @@ test('collectFacts rejects spoofed zero-value and non-Safe-executed priorPayment
 
   assert.deepEqual(collected.problems, []);
   assert.equal(collected.guard.installed, zeroAddress);
-  assert.equal(collected.facts.outflowUsdInWindow, 0, 'fair historical swap nets to $0 outflow');
+  assert.equal(collected.facts.outflowUsdInWindow, 30_000, 'a fair historical swap counts only for the 10% it put at risk');
   assert.deepEqual(collected.facts.knownRecipients, [validRecipient], 'spoofed zero-value and non-Safe transfers are rejected');
 });
 

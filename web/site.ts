@@ -36,6 +36,15 @@ document.addEventListener('click', (e) => {
   if (destination === 'pricing' && plan) analytics.capture('plan_selected', { plan, section });
   else analytics.capture('product_cta_clicked', { destination, section });
 });
+// "I want this" buttons: a count of who asked, and nothing else.
+for (const button of document.querySelectorAll<HTMLButtonElement>('button[data-request]')) {
+  button.addEventListener('click', () => {
+    analytics.capture('feature_requested', { operation: button.dataset.request!, section });
+    button.disabled = true;
+    const note = button.nextElementSibling;
+    if (note) note.textContent = 'Noted, thank you.';
+  });
+}
 const band = (usd: number) => (usd < 1 ? 'none' : usd < 1e5 ? 'under_100k' : usd < 1e6 ? '100k_1m' : usd < 1e7 ? '1m_10m' : usd < 1e8 ? '10m_100m' : 'over_100m');
 
 // ---------------------------------------------------------------- exposure report

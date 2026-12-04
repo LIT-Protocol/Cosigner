@@ -2,6 +2,7 @@
 // leave, in the format Safe{Wallet}'s Transaction Builder imports.
 import { encodeFunctionData, getAddress, keccak256, toHex, zeroAddress } from 'viem';
 import type { Address, Hex } from '../policy/types.js';
+import { signatureState } from './gates.js';
 import { guardAbi, safeAbi } from './onchain.js';
 import type { SafeRow } from './worker.js';
 
@@ -15,6 +16,9 @@ interface Step {
 
 export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDays = 7) {
   const g = (functionName: any, args: any[] = []) => encodeFunctionData({ abi: guardAbi, functionName, args } as any);
+  const setHandler = (handler: Address) =>
+    encodeFunctionData({ abi: safeAbi, functionName: 'setFallbackHandler', args: [handler] });
+  const signatures = signatureState(guard, safe.info?.fallbackHandler);
   let name: string;
   let steps: Step[];
   switch (kind) {
@@ -22,10 +26,21 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
       name = 'Turn on Lit Cosigner';
       const gs = safe.guard_state;
       const alreadyConfigured = !!gs && gs.cosigner.toLowerCase() !== zeroAddress;
+      // First, while it still changes nothing: the gate lets signatures through until the guard
+      // is enforcing.
+      steps =
+        signatures.kind === 'open'
+          ? [
+              {
+                to: safe.address,
+                data: setHandler(signatures.gate),
+                what: 'Stop the Safe signing messages off-chain while enforcement is on. Otherwise its owners could sign a token permit that no guard ever sees.',
+              },
+            ]
+          : [];
       if (alreadyConfigured) {
-        // The guard already has a config for this Safe (e.g. after a prior exit). Calling setup()
-        // on the deployed guard would revert with AlreadySetUp(), so update the existing config.
-        steps = [];
+        // The guard already has a config for this Safe (e.g. after a prior exit), so update it.
+        const before = steps.length;
         if (gs.cosigner.toLowerCase() !== safe.cosigner.toLowerCase()) {
           steps.push({ to: guard, data: g('setCosigner', [safe.cosigner]), what: 'Point the guard at this Safe’s co-signer key.' });
         }
@@ -42,9 +57,9 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
             what: 'Install the guard. From here every transaction needs the co-signer.',
           });
         }
-        if (!steps.length) throw new Error('enforcement is already on for this Safe');
+        if (steps.length === before) throw new Error('enforcement is already on for this Safe');
       } else {
-        steps = [
+        steps.push(
           {
             to: guard,
             data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
@@ -55,7 +70,7 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
             data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
             what: 'Install the guard. From here every transaction needs the co-signer.',
           },
-        ];
+        );
       }
       break;
     }
@@ -80,6 +95,9 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
           data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [zeroAddress] }),
           what: 'Remove the guard from the Safe.',
         },
+        ...(signatures.kind === 'blocked'
+          ? [{ to: safe.address, data: setHandler(signatures.restore), what: "Put back Safe's own fallback handler." }]
+          : []),
       ];
       break;
   }

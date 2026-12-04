@@ -30,7 +30,10 @@ export interface PolicyToken {
 export interface AllowlistEntry {
   address: Address;
   label: string;
-  /** recipient: may be paid. contract: may be called. swap: may be called, and value must come back. */
+  /**
+   * recipient: may be paid. contract: may be called, and given token allowances. swap: the same,
+   * and value must come back.
+   */
   role: 'recipient' | 'contract' | 'swap';
 }
 
@@ -70,6 +73,8 @@ export type Effect =
   | { kind: 'erc20Approve'; token: Address; spender: Address; amount: bigint }
   | { kind: 'authority'; action: string; target: Address; exempt?: boolean }
   | { kind: 'delegatecall'; to: Address; selector: Hex }
+  /** A batch sent to a MultiSend library that could not be read in full. Always refused. */
+  | { kind: 'undecodable'; to: Address }
   | { kind: 'call'; to: Address; selector: Hex; value: bigint };
 
 /** Everything the rules need to know about the world. Gathered separately, so evaluate() is pure. */

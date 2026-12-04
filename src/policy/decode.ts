@@ -1,14 +1,31 @@
 import type { Address, Effect, Hex, SafeTx } from './types.js';
 
-/** MultiSendCallOnly 1.3.0 (both deployments) and 1.4.1. Inner calls cannot be DELEGATECALLs. */
+/** MultiSendCallOnly 1.3.0 (both deployments), 1.4.1 and 1.5.0. Inner calls cannot be DELEGATECALLs. */
 export const MULTISEND_CALL_ONLY: readonly string[] = [
   '0x40a2accbd92bca938b02010e17a5b8929b49130d',
   '0xa1dabef33b3b82c7814b6d82a79e50f4ac44102b',
   '0x9641d764fc13c8b624c04430c7356c1c7c8102e2',
+  '0xa83c336b20401af773b6219ba5027174338d1836',
 ];
+/**
+ * MultiSend 1.3.0 (both deployments), 1.4.1 and 1.5.0. The same batch format, but an inner call
+ * may be a DELEGATECALL. Each inner call is read and judged for what it is, so the library itself
+ * needs no place on anyone's list, and listing it would hide what it carries.
+ */
+export const MULTISEND: readonly string[] = [
+  '0xa238cbeb142c10ef7ad8442c6d1f9e89e07e7761',
+  '0x998739bfdaadde7c933b942a68053933098f9eda',
+  '0x38869bf66a61cf6bdb996a6ae40d5853fd43b526',
+  '0x218543288004cd07832472d464648173c77d7eb7',
+];
+const BATCHERS: readonly string[] = [...MULTISEND_CALL_ONLY, ...MULTISEND];
 
-/** Canonical Uniswap Permit2 deployment on Ethereum, Base and Arbitrum. */
-const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3';
+/** Uniswap's Permit2, at the same address on every chain. Holds allowances on behalf of tokens. */
+export const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3';
+/** The amount recorded for an allowance with no limit of its own (an operator, a DAI permit). */
+const MAX = (1n << 256n) - 1n;
+
+
 const UINT160_MASK = (1n << 160n) - 1n;
 
 const SEL = {
@@ -16,7 +33,25 @@ const SEL = {
   transfer: '0xa9059cbb',
   approve: '0x095ea7b3',
   increaseAllowance: '0x39509351',
+  /** `increaseApproval(address,uint256)`, the same thing on tokens built from early OpenZeppelin. */
+  increaseApproval: '0xd73dd623',
   transferFrom: '0x23b872dd',
+  /** `approveAndCall(address,uint256,bytes)`: an approval that also notifies the spender. */
+  approveAndCall: '0xcae9ca51',
+  /** EIP-2612 `permit(owner,spender,value,deadline,v,r,s)` and the form that takes `bytes signature`. */
+  permit: '0xd505accf',
+  permitBytes: '0x9fd5a6cf',
+  /** DAI's `permit(holder,spender,nonce,expiry,allowed,v,r,s)`: all or nothing. */
+  permitDai: '0x8fcbaf0c',
+  /** EIP-3009 `transferWithAuthorization(from,to,value,...)`, with (v,r,s) and with `bytes signature`. */
+  transferWithAuthorization: '0xe3ee160e',
+  transferWithAuthorizationBytes: '0xcf092995',
+  /** ERC-721 and ERC-1155. */
+  setApprovalForAll: '0xa22cb465',
+  safeTransferFrom721: '0x42842e0e',
+  safeTransferFrom721Data: '0xb88d4fde',
+  safeTransferFrom1155: '0xf242432a',
+  /** Permit2 `approve(token,spender,amount,expiration)`. */
   permit2Approve: '0x87517c45',
 } as const;
 
@@ -44,7 +79,8 @@ const GUARD_ADMIN: Record<string, string> = {
 };
 
 const lc = (a: string) => a.toLowerCase();
-const word = (data: string, i: number) => data.slice(10 + i * 64, 10 + (i + 1) * 64);
+/** Word `i` of the arguments. Bytes past the end read as zero, as they do in the EVM. */
+const word = (data: string, i: number) => data.slice(10 + i * 64, 10 + (i + 1) * 64).padEnd(64, '0');
 const wordAddr = (data: string, i: number) => `0x${word(data, i).slice(24)}` as Address;
 const wordUint = (data: string, i: number) => BigInt(`0x${word(data, i)}`);
 const byteLen = (data: string) => (data.length - 2) / 2;
@@ -77,12 +113,17 @@ function walk(call: Call, ctx: DecodeContext, out: Effect[], depth: number) {
   const to = lc(call.to) as Address;
 
   if (call.operation === 1) {
-    if (MULTISEND_CALL_ONLY.includes(to) && selector === SEL.multiSend && depth < 4) {
-      const inner = parseMultiSend(data);
-      if (inner) {
-        for (const c of inner) walk(c, ctx, out, depth + 1);
+    if (BATCHERS.includes(to)) {
+      // A batch is either read in full or refused. MultiSend itself accepts encodings this parser
+      // does not (a shifted offset, a last entry cut short), so a payload that fails to parse may
+      // still execute, and must never be passed as a harmless call into a trusted library.
+      const inner = selector === SEL.multiSend && depth < 4 ? parseMultiSend(data) : null;
+      if (!inner) {
+        out.push({ kind: 'undecodable', to });
         return;
       }
+      for (const c of inner) walk(c, ctx, out, depth + 1);
+      return;
     }
     out.push({ kind: 'delegatecall', to, selector: byteLen(data) >= 4 ? selector : '0x' });
     return;
@@ -117,21 +158,52 @@ function walk(call: Call, ctx: DecodeContext, out: Effect[], depth: number) {
   if (call.value > 0n) out.push({ kind: 'nativeTransfer', to, amount: call.value });
   if (byteLen(data) === 0) return;
 
+  // Token methods are recognised by selector alone, whatever the length of the call data. A token
+  // ignores bytes after its arguments, and one compiled before Solidity 0.5 reads missing bytes
+  // as zero, so neither changes what the call does.
   const len = byteLen(data);
-  if (selector === SEL.transfer && len >= 68) {
-    out.push({ kind: 'erc20Transfer', token: to, to: wordAddr(data, 0), amount: wordUint(data, 1) });
-  } else if ((selector === SEL.approve || selector === SEL.increaseAllowance) && len >= 68) {
-    out.push({ kind: 'erc20Approve', token: to, spender: wordAddr(data, 0), amount: wordUint(data, 1) });
-  } else if (selector === SEL.transferFrom && len >= 100 && wordAddr(data, 0) === lc(ctx.safe)) {
-    out.push({ kind: 'erc20Transfer', token: to, to: wordAddr(data, 1), amount: wordUint(data, 2) });
-  } else if (to === PERMIT2 && selector === SEL.permit2Approve && len >= 132) {
-    out.push({ kind: 'erc20Approve', token: wordAddr(data, 0), spender: wordAddr(data, 1), amount: wordUint(data, 2) & UINT160_MASK });
+  const fromSafe = wordAddr(data, 0) === lc(ctx.safe);
+  const approve = (token: Address, spender: Address, amount: bigint) => out.push({ kind: 'erc20Approve', token, spender, amount });
+  const transfer = (recipient: Address, amount: bigint) => out.push({ kind: 'erc20Transfer', token: to, to: recipient, amount });
+  if (to === PERMIT2 && selector === SEL.permit2Approve) {
+    // The allowance is on the token named in the call, not on Permit2.
+    approve(wordAddr(data, 0), wordAddr(data, 1), wordUint(data, 2) & UINT160_MASK);
+  } else if (selector === SEL.transfer) {
+    transfer(wordAddr(data, 0), wordUint(data, 1));
+  } else if (
+    selector === SEL.approve ||
+    selector === SEL.increaseAllowance ||
+    selector === SEL.increaseApproval ||
+    selector === SEL.approveAndCall
+  ) {
+    approve(to, wordAddr(data, 0), wordUint(data, 1));
+  } else if ((selector === SEL.permit || selector === SEL.permitBytes) && fromSafe) {
+    approve(to, wordAddr(data, 1), wordUint(data, 2));
+  } else if (selector === SEL.permitDai && fromSafe) {
+    approve(to, wordAddr(data, 1), wordUint(data, 4) === 0n ? 0n : MAX);
+  } else if (selector === SEL.setApprovalForAll) {
+    approve(to, wordAddr(data, 0), wordUint(data, 1) === 0n ? 0n : MAX);
+  } else if (
+    (selector === SEL.transferFrom ||
+      selector === SEL.transferWithAuthorization ||
+      selector === SEL.transferWithAuthorizationBytes) &&
+    fromSafe
+  ) {
+    transfer(wordAddr(data, 1), wordUint(data, 2));
+  } else if ((selector === SEL.safeTransferFrom721 || selector === SEL.safeTransferFrom721Data) && fromSafe) {
+    // One token. Its id is not an amount.
+    transfer(wordAddr(data, 1), 1n);
+  } else if (selector === SEL.safeTransferFrom1155 && fromSafe) {
+    transfer(wordAddr(data, 1), wordUint(data, 3));
   } else {
     out.push({ kind: 'call', to, selector: len >= 4 ? selector : '0x', value: call.value });
   }
 }
 
-/** Parses `multiSend(bytes)`. Returns null if the payload is malformed in any way. */
+/**
+ * Parses `multiSend(bytes)`. Returns null unless the payload is the one canonical encoding of a
+ * non-empty batch, so that what is read here is exactly what MultiSend would execute.
+ */
 export function parseMultiSend(data: Hex): Call[] | null {
   try {
     if (!/^0x([0-9a-f]{2})*$/.test(data) || data.length < 10) return null;

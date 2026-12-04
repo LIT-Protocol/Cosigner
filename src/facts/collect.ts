@@ -2,7 +2,7 @@ import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, keccak256
 import { network } from './networks.js';
 import { SIM_HELPER_CODE } from '../generated/contracts.js';
 import { decodeEffects } from '../policy/decode.js';
-import { toUnits } from '../policy/evaluate.js';
+import { declaredOutflow, outflowOf, toUnits } from '../policy/evaluate.js';
 import type { Address, Effect, Facts, Hex, Policy, SafeTx } from '../policy/types.js';
 import { safeTxHash } from '../safe/hash.js';
 import { commonBlock, quorumBatch, type Provider, type RpcCall } from './rpc.js';
@@ -16,6 +16,8 @@ export const GUARD_SLOT = '0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const EXECUTION_SUCCESS_TOPIC = '0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e';
 const EXECUTION_FAILURE_TOPIC = '0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23';
+/** SafeReceived(address indexed sender, uint256 value): the Safe's own record of native value arriving. */
+const SAFE_RECEIVED_TOPIC = '0x3d0ce9bfc3ed7d6862dbb28b2dea94561fe714a1b4d019aa8af39730d1ad7c3d';
 /** Most history receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
 const MAX_RECEIPTS = 40;
 /** Extra receipt budget reserved for prior-payment evidence so history cannot starve it. */
@@ -336,24 +338,33 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     }
     return out;
   };
-  const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) =>
+  const transfers = (rc: NonNullable<ReturnType<typeof receipt>>, side: 1 | 2) =>
     rc.logs.filter(
       (l) =>
         tokenInfo.has(l.address) &&
         l.topics.length === 3 &&
         l.topics[0] === TRANSFER_TOPIC &&
-        l.topics[1] === safeTopic &&
+        l.topics[side] === safeTopic &&
         WORD_HEX.test(l.data),
     );
-  const receivedBy = (rc: NonNullable<ReturnType<typeof receipt>>) =>
-    rc.logs.filter(
-      (l) =>
-        tokenInfo.has(l.address) &&
-        l.topics.length === 3 &&
-        l.topics[0] === TRANSFER_TOPIC &&
-        l.topics[2] === safeTopic &&
-        WORD_HEX.test(l.data),
-    );
+  const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) => transfers(rc, 1);
+  /** USD of the policy's tokens a receipt shows leaving the Safe (side 1) or arriving (side 2). */
+  const tokenUsd = (rc: NonNullable<ReturnType<typeof receipt>>, side: 1 | 2) => {
+    let usd = 0;
+    for (const l of transfers(rc, side)) {
+      const p = prices[l.address];
+      if (p !== undefined) usd += toUnits(BigInt(l.data), tokenInfo.get(l.address)!.decimals) * p;
+    }
+    return usd;
+  };
+  /** USD of native value a receipt shows the Safe receiving. */
+  const nativeInUsd = (rc: NonNullable<ReturnType<typeof receipt>>) => {
+    let wei = 0n;
+    for (const l of rc.logs) {
+      if (l.address === lc(safe) && l.topics[0] === SAFE_RECEIVED_TOPIC && WORD_HEX.test(l.data)) wei += BigInt(l.data);
+    }
+    return prices.native === undefined ? 0 : toUnits(wei, 18) * prices.native;
+  };
 
   // Outflow in the window: every transaction the Safe executed since the window opened.
   let outflowUsdInWindow = 0;
@@ -366,7 +377,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
       );
     } else {
       const byNonce = new Map(input.history.map((h) => [h.tx.nonce, h]));
-      const perReceipt = new Map<string, { rc: NonNullable<ReturnType<typeof receipt>>; nativeUsd: number }>();
+      const counted = new Set<string>();
       for (let n = nonceThen; n < nonce; n++) {
         const h = byNonce.get(n);
         const rc = h && receipt(h.executionTxHash);
@@ -376,34 +387,21 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
           continue;
         }
         if (!ok) continue; // executed and failed: nothing moved
-        const key = lc(h.executionTxHash);
-        let entry = perReceipt.get(key);
-        if (!entry) {
-          entry = { rc, nativeUsd: 0 };
-          perReceipt.set(key, entry);
-        }
-        for (const e of decodeEffects(h.tx, { safe, guard: input.guard })) {
-          if (e.kind === 'nativeTransfer' && prices.native !== undefined) {
-            entry.nativeUsd += toUnits(e.amount, 18) * prices.native;
-          }
-        }
-      }
-      for (const { rc, nativeUsd } of perReceipt.values()) {
-        let tokenOut = 0;
-        for (const l of paidTo(rc)) {
-          const t = tokenInfo.get(l.address)!;
-          const p = prices[l.address];
-          if (p !== undefined) tokenOut += toUnits(BigInt(l.data), t.decimals) * p;
-        }
-        let tokenIn = 0;
-        for (const l of receivedBy(rc)) {
-          const t = tokenInfo.get(l.address)!;
-          const p = prices[l.address];
-          if (p !== undefined) tokenIn += toUnits(BigInt(l.data), t.decimals) * p;
-        }
-        // Net per-transaction inflows so fair swaps do not exhaust the daily limit, while clamping
-        // at zero so an incoming deposit can never erase an earlier transaction's outflow.
-        outflowUsdInWindow += Math.max(0, tokenOut + nativeUsd - tokenIn);
+        // Counted by the same sum as the transaction being judged, with the receipt standing in
+        // for the simulation. So an allowance granted earlier in the window still counts against
+        // the limit, and a swap counts for what it put at risk, not for everything that passed
+        // through it. Only a swap is set against what arrived: a deposit that happens to land in
+        // the same transaction never erases a payment.
+        const declared = declaredOutflow(policy, decodeEffects(h.tx, { safe, guard: input.guard }), prices);
+        const nativePrice = prices.native ?? 0;
+        const nativeOutUsd = toUnits(declared.nativeWei, 18) * nativePrice;
+        // One on-chain transaction can execute several of the Safe's. Its logs are counted once.
+        const first = !counted.has(lc(h.executionTxHash));
+        counted.add(lc(h.executionTxHash));
+        const seen = first
+          ? { out: tokenUsd(rc, 1) + nativeOutUsd, in: tokenUsd(rc, 2) + nativeInUsd(rc) }
+          : { out: nativeOutUsd, in: 0 };
+        outflowUsdInWindow += outflowOf(policy, declared, nativePrice, seen);
       }
     }
   }
