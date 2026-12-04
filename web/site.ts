@@ -94,7 +94,7 @@ function renderReport(r: Report): HTMLElement {
           el('li', {}, el('i', {}, '✓'), el('span', {}, 'A DELEGATECALL to a contract you have not listed would be refused. So would a change of owners, threshold or modules, until 48 hours had passed.')),
           el('li', {}, el('i', {}, '✓'), el('span', {}, 'Your owners could remove it at any time, after a delay you choose.')),
         ),
-        el('p', { class: 'row', style: 'margin-top:18px' }, el('a', { class: 'btn primary', href: '/app' }, 'Watch this Safe for free'), el('a', { class: 'btn', href: '/pricing' }, 'See pricing')),
+        el('p', { class: 'row fix-cta' }, el('a', { class: 'btn primary', href: '/app' }, 'Watch this Safe for free'), el('a', { class: 'btn', href: '/pricing' }, 'See pricing')),
         el('p', { class: 'small muted' }, 'Watching changes nothing on-chain. You sign in with an owner wallet and see what the co-signer would do with each transaction.'),
       );
 
@@ -105,7 +105,7 @@ function renderReport(r: Report): HTMLElement {
       'section',
       {},
       el('h3', {}, `Exposure report · ${r.chain}`),
-      el('p', { class: 'mono small', style: 'margin:0' }, el('a', { href: `${r.explorer}/address/${r.address}`, target: '_blank', rel: 'noopener' }, r.address)),
+      el('p', { class: 'mono small report-addr' }, el('a', { href: `${r.explorer}/address/${r.address}`, target: '_blank', rel: 'noopener' }, r.address)),
       el('p', { class: 'headline' }, headline(r)),
       el(
         'div',

@@ -2,6 +2,7 @@ import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, keccak256
 import { network } from './networks.js';
 import { SIM_HELPER_CODE } from '../generated/contracts.js';
 import { decodeEffects } from '../policy/decode.js';
+import { toUnits } from '../policy/evaluate.js';
 import type { Address, Effect, Facts, Hex, Policy, SafeTx } from '../policy/types.js';
 import { safeTxHash } from '../safe/hash.js';
 import { commonBlock, quorumBatch, type Provider, type RpcCall } from './rpc.js';
@@ -15,8 +16,13 @@ export const GUARD_SLOT = '0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const EXECUTION_SUCCESS_TOPIC = '0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e';
 const EXECUTION_FAILURE_TOPIC = '0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23';
-/** Most receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
+/** Most history receipts one evaluation will fetch. A Safe busier than this in one window is refused. */
 const MAX_RECEIPTS = 40;
+/** Extra receipt budget reserved for prior-payment evidence so history cannot starve it. */
+const MAX_PRIOR_RECEIPTS = 10;
+const WORD_HEX = /^0x[0-9a-f]{64}$/;
+const normHex = (v: unknown) => (typeof v === 'string' ? v.toLowerCase() : v);
+const slotAddr = (word: string) => `0x${word.replace(/^0x/i, '').toLowerCase().padStart(64, '0').slice(-40)}` as Address;
 /** A price older than this is treated as missing. Chainlink stablecoin feeds beat once a day. */
 const MAX_PRICE_AGE = 26 * 3600;
 
@@ -130,15 +136,16 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const ethCall = (to: Address, data: Hex, overrides?: unknown): RpcCall => ({
     method: 'eth_call',
     params: overrides ? [{ to, data }, at, overrides] : [{ to, data }, at],
+    normalize: normHex,
   });
 
   const iBlock = add({
     method: 'eth_getBlockByNumber',
     params: [at, false],
-    normalize: (b) => ({ hash: b?.hash, timestamp: b?.timestamp }),
+    normalize: (b) => ({ hash: normHex(b?.hash), timestamp: normHex(b?.timestamp) }),
   });
   const iNonce = add(ethCall(safe, NONCE_SELECTOR));
-  const iGuardSlot = add({ method: 'eth_getStorageAt', params: [safe, GUARD_SLOT, at] });
+  const iGuardSlot = add({ method: 'eth_getStorageAt', params: [safe, GUARD_SLOT, at], normalize: normHex });
   const iGuardCfg = input.guard
     ? add(ethCall(lc(input.guard) as Address, (GUARD_CONFIG_SELECTOR + pad(safe).slice(2)) as Hex))
     : -1;
@@ -201,13 +208,14 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const iNonceThen = add({
     method: 'eth_call',
     params: [{ to: safe, data: NONCE_SELECTOR }, toHex(startBlock)],
+    normalize: normHex,
   });
 
   const safeTopic = pad(lc(safe) as Hex);
   const receiptIndex = new Map<string, number>();
-  const wantReceipt = (hash: Hex) => {
+  const wantReceipt = (hash: Hex, cap: number) => {
     const k = lc(hash);
-    if (receiptIndex.has(k) || receiptIndex.size >= MAX_RECEIPTS) return;
+    if (receiptIndex.has(k) || receiptIndex.size >= cap) return;
     receiptIndex.set(
       k,
       add({
@@ -215,14 +223,20 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
         params: [hash],
         normalize: (rc) =>
           rc && {
-            status: rc.status,
-            blockNumber: rc.blockNumber,
-            logs: (rc.logs ?? []).map((l: any) => ({ address: lc(l.address), topics: l.topics, data: l.data })),
+            status: normHex(rc.status),
+            blockNumber: normHex(rc.blockNumber),
+            logs: (rc.logs ?? []).map((l: any) => ({
+              address: lc(String(l.address ?? '')),
+              topics: (l.topics ?? []).map((t: any) => lc(String(t ?? ''))),
+              data: lc(String(l.data ?? '0x')),
+            })),
           },
       }),
     );
   };
-  for (const h of input.history) wantReceipt(h.executionTxHash);
+  // Prioritize the newest nonces first so stale history cannot crowd out transactions inside the window.
+  const sortedHistory = [...input.history].sort((a, b) => (b.tx.nonce > a.tx.nonce ? 1 : b.tx.nonce < a.tx.nonce ? -1 : 0));
+  for (const h of sortedHistory) wantReceipt(h.executionTxHash, MAX_RECEIPTS);
 
   // Has the Safe paid these addresses before?
   const allow = new Set(policy.allowlist.map((a) => lc(a.address)));
@@ -239,7 +253,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     if (who && !allow.has(lc(who))) candidates.add(lc(who));
   }
   const priorPayments = input.priorPayments.filter((p) => candidates.has(lc(p.recipient)));
-  for (const p of priorPayments) wantReceipt(p.txHash);
+  for (const p of priorPayments) wantReceipt(p.txHash, MAX_RECEIPTS + MAX_PRIOR_RECEIPTS);
 
   const r = await quorumBatch(fetchFn, providers, calls, min);
 
@@ -248,7 +262,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const nonce = BigInt(r[iNonce] as string);
 
   const guard: GuardState = {
-    installed: `0x${(r[iGuardSlot] as string).slice(26)}` as Address,
+    installed: slotAddr(r[iGuardSlot] as string),
     cosigner: '0x0000000000000000000000000000000000000000',
     exitDelay: 0,
     disableAt: 0,
@@ -282,9 +296,12 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
         r[p.iRound] as Hex,
       );
       const decimals = Number(BigInt(r[p.iDecimals] as string));
+      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) throw new Error('bad decimals');
       if (answer <= 0n) throw new Error('non-positive answer');
-      if (now - Number(updatedAt) > MAX_PRICE_AGE) throw new Error('stale');
-      prices[p.key] = Number(answer) / 10 ** decimals;
+      if (updatedAt === 0n || now - Number(updatedAt) > MAX_PRICE_AGE) throw new Error('stale');
+      const val = toUnits(answer, decimals);
+      if (!Number.isFinite(val) || val <= 0) throw new Error('unusable answer');
+      prices[p.key] = val;
     } catch (e) {
       problems.push(`No usable price from feed ${p.feed} (${(e as Error).message}).`);
     }
@@ -321,7 +338,21 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   };
   const paidTo = (rc: NonNullable<ReturnType<typeof receipt>>) =>
     rc.logs.filter(
-      (l) => tokenInfo.has(l.address) && l.topics.length === 3 && l.topics[0] === TRANSFER_TOPIC && l.topics[1] === safeTopic,
+      (l) =>
+        tokenInfo.has(l.address) &&
+        l.topics.length === 3 &&
+        l.topics[0] === TRANSFER_TOPIC &&
+        l.topics[1] === safeTopic &&
+        WORD_HEX.test(l.data),
+    );
+  const receivedBy = (rc: NonNullable<ReturnType<typeof receipt>>) =>
+    rc.logs.filter(
+      (l) =>
+        tokenInfo.has(l.address) &&
+        l.topics.length === 3 &&
+        l.topics[0] === TRANSFER_TOPIC &&
+        l.topics[2] === safeTopic &&
+        WORD_HEX.test(l.data),
     );
 
   // Outflow in the window: every transaction the Safe executed since the window opened.
@@ -329,44 +360,71 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const rawThen = r[iNonceThen] as string;
   const nonceThen = rawThen && rawThen.length > 2 ? BigInt(rawThen) : 0n;
   if (policy.rules.outflowLimit) {
-    const byNonce = new Map(input.history.map((h) => [h.tx.nonce, h]));
-    const counted = new Set<string>();
-    for (let n = nonceThen; n < nonce; n++) {
-      const h = byNonce.get(n);
-      const rc = h && receipt(h.executionTxHash);
-      const ok = h && rc ? executedIn(rc).get(lc(safeTxHash(chainId, safe, h.tx))) : undefined;
-      if (!h || !rc || ok === undefined) {
-        problems.push(`The Safe's transaction at nonce ${n} could not be confirmed, so recent outflow is unknown.`);
-        continue;
+    if (nonce > nonceThen && nonce - nonceThen > BigInt(MAX_RECEIPTS)) {
+      problems.push(
+        `The Safe executed ${nonce - nonceThen} transactions in the window (limit ${MAX_RECEIPTS}), so recent outflow cannot be confirmed.`,
+      );
+    } else {
+      const byNonce = new Map(input.history.map((h) => [h.tx.nonce, h]));
+      const perReceipt = new Map<string, { rc: NonNullable<ReturnType<typeof receipt>>; nativeUsd: number }>();
+      for (let n = nonceThen; n < nonce; n++) {
+        const h = byNonce.get(n);
+        const rc = h && receipt(h.executionTxHash);
+        const ok = h && rc ? executedIn(rc).get(lc(safeTxHash(chainId, safe, h.tx))) : undefined;
+        if (!h || !rc || ok === undefined) {
+          problems.push(`The Safe's transaction at nonce ${n} could not be confirmed, so recent outflow is unknown.`);
+          continue;
+        }
+        if (!ok) continue; // executed and failed: nothing moved
+        const key = lc(h.executionTxHash);
+        let entry = perReceipt.get(key);
+        if (!entry) {
+          entry = { rc, nativeUsd: 0 };
+          perReceipt.set(key, entry);
+        }
+        for (const e of decodeEffects(h.tx, { safe, guard: input.guard })) {
+          if (e.kind === 'nativeTransfer' && prices.native !== undefined) {
+            entry.nativeUsd += toUnits(e.amount, 18) * prices.native;
+          }
+        }
       }
-      if (!ok) continue; // executed and failed: nothing moved
-      if (!counted.has(lc(h.executionTxHash))) {
-        counted.add(lc(h.executionTxHash));
+      for (const { rc, nativeUsd } of perReceipt.values()) {
+        let tokenOut = 0;
         for (const l of paidTo(rc)) {
           const t = tokenInfo.get(l.address)!;
           const p = prices[l.address];
-          if (p !== undefined) outflowUsdInWindow += (Number(BigInt(l.data)) / 10 ** t.decimals) * p;
+          if (p !== undefined) tokenOut += toUnits(BigInt(l.data), t.decimals) * p;
         }
-      }
-      for (const e of decodeEffects(h.tx, { safe, guard: input.guard })) {
-        if (e.kind === 'nativeTransfer' && prices.native !== undefined) {
-          outflowUsdInWindow += (Number(e.amount) / 1e18) * prices.native;
+        let tokenIn = 0;
+        for (const l of receivedBy(rc)) {
+          const t = tokenInfo.get(l.address)!;
+          const p = prices[l.address];
+          if (p !== undefined) tokenIn += toUnits(BigInt(l.data), t.decimals) * p;
         }
+        // Net per-transaction inflows so fair swaps do not exhaust the daily limit, while clamping
+        // at zero so an incoming deposit can never erase an earlier transaction's outflow.
+        outflowUsdInWindow += Math.max(0, tokenOut + nativeUsd - tokenIn);
       }
     }
   }
 
-  // Known recipients: each claim needs a receipt showing the Safe paying that address.
+  // Known recipients: each claim needs a receipt showing the Safe itself executed a transaction
+  // that actually paid a non-zero amount to that address.
+  const hasSafeExecution = (rc: NonNullable<ReturnType<typeof receipt>>) =>
+    rc.logs.some((l) => l.address === safe && l.topics[0] === EXECUTION_SUCCESS_TOPIC);
   const known = new Set<string>();
   for (const p of priorPayments) {
     const rc = receipt(p.txHash);
     if (!rc) continue;
     const who = lc(p.recipient);
-    if (paidTo(rc).some((l) => `0x${l.topics[2]!.slice(26)}` === who)) {
+    if (
+      hasSafeExecution(rc) &&
+      paidTo(rc).some((l) => BigInt(l.data) > 0n && `0x${l.topics[2]!.slice(26)}` === who)
+    ) {
       known.add(who);
     } else if (p.tx && executedIn(rc).get(lc(safeTxHash(chainId, safe, p.tx))) === true) {
       const paid = decodeEffects(p.tx, { safe, guard: input.guard }).some(
-        (e) => e.kind === 'nativeTransfer' && lc(e.to) === who,
+        (e) => e.kind === 'nativeTransfer' && e.amount > 0n && lc(e.to) === who,
       );
       if (paid) known.add(who);
     }

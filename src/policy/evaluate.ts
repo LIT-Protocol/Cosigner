@@ -1,4 +1,3 @@
-import { MULTISEND_CALL_ONLY } from './decode.js';
 import type { Effect, Facts, Policy, Reason, SafeTx, Verdict } from './types.js';
 
 const lc = (a: string) => a.toLowerCase();
@@ -12,7 +11,7 @@ export function formatUsd(n: number): string {
   return `$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
-function toUnits(amount: bigint, decimals: number): number {
+export function toUnits(amount: bigint, decimals: number): number {
   const neg = amount < 0n;
   const abs = neg ? -amount : amount;
   const base = 10n ** BigInt(decimals);
@@ -60,7 +59,9 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
   const tokens = new Map(policy.tokens.map((t) => [lc(t.address), t]));
   const allow = new Map(policy.allowlist.map((a) => [lc(a.address), a]));
   const history = new Set(facts.knownRecipients.map(lc));
-  const delegateOk = new Set([...MULTISEND_CALL_ONLY, ...policy.delegatecallTargets.map(lc)]);
+  // Valid MultiSendCallOnly batches are unpacked by decodeEffects; an opaque DELEGATECALL to
+  // MultiSendCallOnly means the payload could not be decoded and must not be waved through.
+  const delegateOk = new Set(policy.delegatecallTargets.map(lc));
   const label = (addr: string) => {
     const a = allow.get(lc(addr));
     return a ? `${a.label} (${short(addr)})` : short(addr);
@@ -133,7 +134,10 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
     } else if (e.kind === 'erc20Transfer' || e.kind === 'erc20Approve') {
       if (e.kind === 'erc20Approve') {
         const spender = lc(e.spender);
-        if (isSwap ? swapTargets.has(spender) : allow.has(spender)) continue;
+        const role = allow.get(spender)?.role;
+        // Approvals to payment recipients still represent spendable outflow; only swap targets (in
+        // a swap batch) or allowlisted contracts/swaps (outside a swap batch) are exempt.
+        if (isSwap ? swapTargets.has(spender) : role === 'contract' || role === 'swap') continue;
       }
       if (e.kind === 'erc20Approve' && e.amount === 0n) continue;
       const t = tokens.get(lc(e.token));
@@ -170,12 +174,13 @@ export function evaluate(policy: Policy, tx: SafeTx, effects: Effect[], facts: F
   }
 
   // The decoder also emits a transfer for native value attached to a router call.
-  // All other explicit payments remain a floor on the simulated balance loss.
+  // All other explicit payments remain a floor on the simulated balance loss, and new approvals
+  // always stack on top because they represent additional pullable value after execution.
   const nativePrice = facts.prices.native ?? 0;
-  const nativePayments = toUnits(nativeOut - nativeSwapValue, 18) * nativePrice;
+  const nativePayments = toUnits(nativeOut > nativeSwapValue ? nativeOut - nativeSwapValue : 0n, 18) * nativePrice;
   const outflowUsd = isSwap && facts.sim
     ? approvalOut + Math.max(0, transferOut + nativePayments, simOut - simIn)
-    : Math.max(transferOut + toUnits(nativeOut, 18) * nativePrice + approvalOut, simOut);
+    : approvalOut + Math.max(transferOut + toUnits(nativeOut, 18) * nativePrice, simOut);
 
   if (isSwap && policy.rules.swapReturns) {
     const pct = policy.rules.swapReturns.minReturnPct;

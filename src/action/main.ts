@@ -109,6 +109,9 @@ export async function run(config: ActionConfig, params: ActionParams): Promise<A
   let firstSeenAt: number | null = null;
   const rDomain = receiptDomain(chainId, safe);
   if (params.firstSeen) {
+    if (!Number.isSafeInteger(params.firstSeen.seenAt) || params.firstSeen.seenAt < 0) {
+      throw new Error('first-seen receipt has an invalid timestamp');
+    }
     const signer = await recoverTypedDataAddress({
       domain: rDomain,
       types: FIRST_SEEN_TYPES,
@@ -138,7 +141,7 @@ export async function run(config: ActionConfig, params: ActionParams): Promise<A
   }
 
   let firstSeen: ActionResult['firstSeen'] = params.firstSeen ?? null;
-  if (verdict.decision === 'hold' && !firstSeen && tx.nonce === facts.nonce) {
+  if (verdict.decision === 'hold' && !firstSeen && !single && tx.nonce === facts.nonce) {
     firstSeen = {
       seenAt: facts.now,
       signature: await account.signTypedData({
@@ -151,7 +154,7 @@ export async function run(config: ActionConfig, params: ActionParams): Promise<A
   }
 
   let approval: ActionResult['approval'] = null;
-  if (verdict.decision === 'sign' && bound && !single && config.guard) {
+  if (verdict.decision === 'sign' && bound && !exited && !single && config.guard) {
     approval = {
       signature: await account.signTypedData({
         domain: guardDomain(chainId, config.guard),

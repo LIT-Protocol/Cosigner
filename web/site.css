@@ -48,6 +48,8 @@ main>section{margin:0 0 64px}
 .fix{list-style:none;padding:0;margin:0;display:grid;gap:8px;max-width:78ch}
 .fix li{display:flex;gap:10px}
 .fix li i{font-style:normal;color:var(--good);font-family:var(--mono)}
+.fix-cta{margin-top:18px}
+.report-addr{margin:0}
 .fine{font-size:13px;color:var(--muted);max-width:80ch}
 .loading{color:var(--muted);padding:12px 0}
 

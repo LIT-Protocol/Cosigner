@@ -26,10 +26,19 @@ contract SimHelper {
         }
 
         deltas = new int256[](n + 1);
-        deltas[0] = int256(safe.balance) - int256(before[0]);
+        deltas[0] = _delta(before[0], safe.balance);
         for (uint256 i = 0; i < n; i++) {
-            deltas[i + 1] = int256(_balanceOf(tokens[i], safe)) - int256(before[i + 1]);
+            deltas[i + 1] = _delta(before[i + 1], _balanceOf(tokens[i], safe));
         }
+    }
+
+    function _delta(uint256 beforeBal, uint256 afterBal) private pure returns (int256) {
+        if (afterBal >= beforeBal) {
+            uint256 diff = afterBal - beforeBal;
+            return diff > uint256(type(int256).max) ? type(int256).max : int256(diff);
+        }
+        uint256 loss = beforeBal - afterBal;
+        return loss > uint256(type(int256).max) ? type(int256).min : -int256(loss);
     }
 
     function _balanceOf(address token, address who) private view returns (uint256) {

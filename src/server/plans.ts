@@ -18,21 +18,47 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
   let name: string;
   let steps: Step[];
   switch (kind) {
-    case 'enable':
+    case 'enable': {
       name = 'Turn on Lit Cosigner';
-      steps = [
-        {
-          to: guard,
-          data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
-          what: `Register this Safe's co-signer and policy with the guard, with a ${exitDelayDays}-day exit delay.`,
-        },
-        {
-          to: safe.address,
-          data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
-          what: 'Install the guard. From here every transaction needs the co-signer.',
-        },
-      ];
+      const gs = safe.guard_state;
+      const alreadyConfigured = !!gs && gs.cosigner.toLowerCase() !== zeroAddress;
+      if (alreadyConfigured) {
+        // The guard already has a config for this Safe (e.g. after a prior exit). Calling setup()
+        // on the deployed guard would revert with AlreadySetUp(), so update the existing config.
+        steps = [];
+        if (gs.cosigner.toLowerCase() !== safe.cosigner.toLowerCase()) {
+          steps.push({ to: guard, data: g('setCosigner', [safe.cosigner]), what: 'Point the guard at this Safe’s co-signer key.' });
+        }
+        if (gs.policyHash.toLowerCase() !== safe.policy_hash.toLowerCase()) {
+          steps.push({ to: guard, data: g('setPolicyHash', [safe.policy_hash]), what: 'Register this Safe’s policy hash.' });
+        }
+        if (gs.disableAt > 0) {
+          steps.push({ to: guard, data: g('cancelDisable'), what: 'Clear the completed exit so enforcement resumes.' });
+        }
+        if (gs.installed.toLowerCase() !== guard.toLowerCase()) {
+          steps.push({
+            to: safe.address,
+            data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
+            what: 'Install the guard. From here every transaction needs the co-signer.',
+          });
+        }
+        if (!steps.length) throw new Error('enforcement is already on for this Safe');
+      } else {
+        steps = [
+          {
+            to: guard,
+            data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
+            what: `Register this Safe's co-signer and policy with the guard, with a ${exitDelayDays}-day exit delay.`,
+          },
+          {
+            to: safe.address,
+            data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
+            what: 'Install the guard. From here every transaction needs the co-signer.',
+          },
+        ];
+      }
       break;
+    }
     case 'policy':
       if (!safe.pending_policy_hash) throw new Error('no policy change is waiting');
       name = 'Change Lit Cosigner policy';

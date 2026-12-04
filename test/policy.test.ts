@@ -6,6 +6,7 @@ import { decodeEffects, MULTISEND_CALL_ONLY } from '../src/policy/decode.js';
 import { defaultPolicy } from '../src/policy/defaults.js';
 import { evaluate } from '../src/policy/evaluate.js';
 import type { Address, Facts, Hex, Policy, SafeTx } from '../src/policy/types.js';
+import { validatePolicy } from '../src/policy/validate.js';
 import { safeTxHash } from '../src/safe/hash.js';
 
 const SAFE = '0x8f2a00000000000000000000000000000000c410' as Address;
@@ -208,10 +209,118 @@ test('a DELEGATECALL inside a MultiSend batch is still a DELEGATECALL', () => {
   assert.deepEqual(rules(run(batch), 'refuse'), ['delegatecall']);
 });
 
-test('a malformed MultiSend payload is treated as an opaque DELEGATECALL', () => {
+test('a malformed MultiSend payload is treated as an opaque DELEGATECALL and refused', () => {
   const batch = tx({ to: MULTISEND_CALL_ONLY[0] as Address, operation: 1, data: '0x8d80ff0a00ff' });
   const effects = decodeEffects(batch, { safe: SAFE, guard: GUARD });
   assert.equal(effects[0]!.kind, 'delegatecall');
+  const v = run(batch);
+  assert.equal(v.decision, 'refuse');
+  assert.deepEqual(rules(v, 'refuse'), ['delegatecall']);
+});
+
+test('a MultiSendCallOnly payload with non-32 ABI offset is still unpacked and checked', () => {
+  const removeGuard = encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [ZERO] });
+  const packed = encodePacked(
+    ['uint8', 'address', 'uint256', 'uint256', 'bytes'],
+    [0, SAFE, 0n, BigInt((removeGuard.length - 2) / 2), removeGuard],
+  );
+  const packedHex = packed.slice(2);
+  const lenHex = (packedHex.length / 2).toString(16).padStart(64, '0');
+  // Valid Solidity ABI encoding with bytes offset = 64 (0x40) instead of 32 (0x20).
+  const data = `0x8d80ff0a${(64).toString(16).padStart(64, '0')}${'00'.repeat(32)}${lenHex}${packedHex}` as Hex;
+  const batch = tx({ to: MULTISEND_CALL_ONLY[0] as Address, operation: 1, data });
+  const v = run(batch);
+  assert.equal(v.decision, 'hold');
+  assert.deepEqual(rules(v, 'hold'), ['authorityDelay']);
+});
+
+test('transfer and transferFrom with trailing calldata still decode recipient and unpriced tokens', () => {
+  const transferData = encodeFunctionData({ abi: erc20, functionName: 'transfer', args: [STRANGER, usdc(1_000)] });
+  const paddedTransfer = tx({ to: USDC, data: `${transferData}00` as Hex });
+  assert.equal(run(paddedTransfer).decision, 'hold');
+  assert.deepEqual(rules(run(paddedTransfer), 'hold'), ['newRecipientDelay']);
+
+  // Unpriced token with trailing calldata must still be refused, not treated as an opaque call.
+  const unpriced = tx({ to: STRANGER, data: `${transferData}00` as Hex });
+  assert.ok(rules(run(unpriced), 'refuse').includes('outflowLimit'));
+
+  const transferFromAbi = parseAbi(['function transferFrom(address from, address to, uint256 amount)']);
+  const tfData = encodeFunctionData({ abi: transferFromAbi, functionName: 'transferFrom', args: [SAFE, STRANGER, usdc(1_000)] });
+  const paddedTf = tx({ to: USDC, data: `${tfData}00` as Hex });
+  assert.deepEqual(rules(run(paddedTf), 'hold'), ['newRecipientDelay']);
+});
+
+test('Permit2 approve is decoded as an ERC-20 approval', () => {
+  const permit2 = '0x000000000022d473030f116ddee9f6b43ac78ba3' as Address;
+  const permit2Abi = parseAbi(['function approve(address token, address spender, uint160 amount, uint48 expiration)']);
+  const data = encodeFunctionData({
+    abi: permit2Abi,
+    functionName: 'approve',
+    args: [USDC, STRANGER, (1n << 160n) - 1n, 2_000_000_000],
+  });
+  const v = run(tx({ to: permit2, data }));
+  assert.equal(v.decision, 'refuse');
+  assert.ok(rules(v, 'refuse').includes('outflowLimit'));
+  assert.ok(rules(v, 'hold').includes('newRecipientDelay'));
+});
+
+test('approving an allowlisted recipient still counts against outflow limits and refuses unlimited', () => {
+  const unlimited = tx({
+    to: USDC,
+    data: encodeFunctionData({ abi: erc20, functionName: 'approve', args: [DEEL, 2n ** 256n - 1n] }),
+  });
+  assert.equal(run(unlimited).decision, 'refuse');
+  assert.ok(rules(run(unlimited), 'refuse').includes('outflowLimit'));
+
+  const bounded = tx({
+    to: USDC,
+    data: encodeFunctionData({ abi: erc20, functionName: 'approve', args: [DEEL, usdc(260_000)] }),
+  });
+  assert.equal(run(bounded).decision, 'refuse');
+  assert.ok(rules(run(bounded), 'refuse').includes('outflowLimit'));
+});
+
+test('non-swap batch stacks approvals on top of simulated outflows', () => {
+  const opaque = tx({ to: DEEL, data: '0xdeadbeef' });
+  const effects = [
+    ...decodeEffects(opaque, { safe: SAFE }),
+    { kind: 'erc20Approve' as const, token: USDC, spender: STRANGER, amount: usdc(200_000) },
+  ];
+  const v = evaluate(policy, opaque, effects, facts({ sim: { ok: true, deltas: { [USDC.toLowerCase()]: (-usdc(200_000)).toString() } } }));
+  assert.equal(Math.round(v.outflowUsd), 400_000);
+  assert.ok(rules(v, 'refuse').includes('outflowLimit'));
+});
+
+test('scheduleDisable with trailing calldata or ETH value is not exempt', () => {
+  const trailing = tx({ to: GUARD, data: `${encodeFunctionData({ abi: guardAbi, functionName: 'scheduleDisable' })}00` as Hex });
+  assert.equal(run(trailing).decision, 'hold');
+  const withEth = tx({ to: GUARD, value: 1n, data: encodeFunctionData({ abi: guardAbi, functionName: 'scheduleDisable' }) });
+  assert.equal(run(withEth).decision, 'hold');
+});
+
+test('validatePolicy rejects fractional decimals/confirmations, non-boolean delegatecall flag, and duplicate targets', () => {
+  const badDec = structuredClone(policy);
+  badDec.tokens[0]!.decimals = 6.5;
+  assert.throws(() => validatePolicy(badDec, 1, SAFE), /whole number/);
+
+  const badConf = structuredClone(policy);
+  badConf.rules.confirmAbove = { usd: 1000, confirmations: 1.5 };
+  assert.throws(() => validatePolicy(badConf, 1, SAFE), /whole number/);
+
+  const badFlag = structuredClone(policy) as any;
+  badFlag.rules.blockUnknownDelegatecall = 'yes';
+  assert.throws(() => validatePolicy(badFlag, 1, SAFE), /true or false/);
+
+  const dupTarget = structuredClone(policy);
+  dupTarget.delegatecallTargets = [ROUTER, ROUTER];
+  assert.throws(() => validatePolicy(dupTarget, 1, SAFE), /listed twice/);
+});
+
+test('txFromJson rejects negative values, invalid addresses, and odd-length hex', () => {
+  const base = txToJson(pay(DEEL, 10));
+  assert.throws(() => txFromJson({ ...base, value: '-1' }), /uint256/);
+  assert.throws(() => txFromJson({ ...base, to: '0x1234' as Address }), /not an address/);
+  assert.throws(() => txFromJson({ ...base, data: '0xabc' as Hex }), /valid hex/);
 });
 
 test('an unlimited approval to an unknown spender is refused', () => {

@@ -1,7 +1,7 @@
 // One Safe: its queue, rules, enforcement and settings.
 import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { getAddress } from 'viem';
+import { formatUnits, getAddress } from 'viem';
 import type { Policy } from '../../src/policy/types.js';
 import { analytics, api, cx, download, modeOf, SAFE_PREFIX, short, usd, type Me } from './lib.js';
 import { Address, Badge, Button, Callout, Card, CardHeader, Empty, ErrorText, Fact, Field, Icon, Input, ModeBadge, NumberField, Select, Spinner, Switch, type IconName } from './ui.js';
@@ -130,7 +130,7 @@ function describe(e: any, s: any): string {
     const decimals = token ? t?.decimals : 18;
     const symbol = token ? (t?.symbol ?? `token ${short(token)}`) : p.native.symbol;
     if (decimals === undefined) return `${raw} units of ${symbol}`;
-    const n = Number(BigInt(raw)) / 10 ** decimals;
+    const n = Number(formatUnits(BigInt(raw), decimals));
     return `${n.toLocaleString('en-US', { maximumFractionDigits: 6 })} ${symbol}`;
   };
   switch (e.kind) {
@@ -151,7 +151,10 @@ function verdictOf(t: any, s: any): { label: string; tone: Tone; icon: IconName 
   if (t.status === 'dropped') return { label: 'Replaced', tone: 'neutral', icon: 'x' };
   if (t.eval_error && !v) return { label: 'Could not check', tone: 'warn', icon: 'alert' };
   if (s.nonce !== null && t.nonce > s.nonce) return { label: 'Queued', tone: 'neutral', icon: 'queue' };
-  if (v?.decision === 'sign') return { label: s.enforcing ? 'Co-signed' : 'Would co-sign', tone: 'good', icon: 'check' };
+  if (v?.decision === 'sign') {
+    if (s.enforcing && !t.approval_tx && !t.result?.approval?.signature) return { label: 'Checking', tone: 'neutral', icon: 'refresh' };
+    return { label: s.enforcing ? 'Co-signed' : 'Would co-sign', tone: 'good', icon: 'check' };
+  }
   if (v?.decision === 'hold') return { label: 'Held', tone: 'warn', icon: 'clock' };
   // The transaction service lags the chain for a few seconds; a refusal for that reason alone is not a verdict.
   if (v?.decision === 'refuse' && v.reasons.every((x: any) => x.level !== 'refuse' || x.rule === 'facts')) return { label: 'Checking', tone: 'neutral', icon: 'refresh' };
@@ -311,20 +314,20 @@ function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
         <CardHeader title="Rules" hint={s.enforcing ? 'These rules are enforced. A change takes effect after your owners approve it on-chain.' : 'While watching, changes apply as soon as you save.'} />
         <div class="divide-y divide-line">
           <RuleRow on={!!r.newRecipientDelay} toggle={toggle('newRecipientDelay')} title="New recipients wait" help="Payments, approvals and calls to addresses this Safe has never dealt with.">
-            <NumberField label="Hours" suffix="hours" disabled={!r.newRecipientDelay} value={keep.newRecipientDelay.hours} onChange={(n) => setValue('newRecipientDelay', 'hours', n)} />
+            <NumberField label="Hours" suffix="hours" disabled={!r.newRecipientDelay} value={r.newRecipientDelay?.hours ?? keep.newRecipientDelay.hours} onChange={(n) => setValue('newRecipientDelay', 'hours', n)} />
           </RuleRow>
           <RuleRow on={!!r.outflowLimit} toggle={toggle('outflowLimit')} title="Outflow limit" help="Counts everything that leaves the Safe, including batches and approvals to unlisted spenders.">
-            <NumberField label="Dollars" prefix="$" wide disabled={!r.outflowLimit} value={keep.outflowLimit.usd} onChange={(n) => setValue('outflowLimit', 'usd', n)} />
+            <NumberField label="Dollars" prefix="$" wide disabled={!r.outflowLimit} value={r.outflowLimit?.usd ?? keep.outflowLimit.usd} onChange={(n) => setValue('outflowLimit', 'usd', n)} />
             <span>per</span>
-            <NumberField label="Hours" suffix="hours" disabled={!r.outflowLimit} value={keep.outflowLimit.windowHours} onChange={(n) => setValue('outflowLimit', 'windowHours', n)} />
+            <NumberField label="Hours" suffix="hours" disabled={!r.outflowLimit} value={r.outflowLimit?.windowHours ?? keep.outflowLimit.windowHours} onChange={(n) => setValue('outflowLimit', 'windowHours', n)} />
           </RuleRow>
           <RuleRow on={r.blockUnknownDelegatecall} toggle={(on) => edit((d) => void (d.rules.blockUnknownDelegatecall = on))} title="Refuse DELEGATECALL to unknown contracts" help="The pattern behind the February 2025 Bybit theft. Safe’s own batching contract is always allowed and its contents are checked." />
           <RuleRow on={!!r.authorityDelay} toggle={toggle('authorityDelay')} title="Delay changes of control" help="Owners, threshold, modules, the guard and the co-signer itself.">
-            <NumberField label="Hours" suffix="hours" disabled={!r.authorityDelay} value={keep.authorityDelay.hours} onChange={(n) => setValue('authorityDelay', 'hours', n)} />
+            <NumberField label="Hours" suffix="hours" disabled={!r.authorityDelay} value={r.authorityDelay?.hours ?? keep.authorityDelay.hours} onChange={(n) => setValue('authorityDelay', 'hours', n)} />
           </RuleRow>
           <RuleRow on={!!r.swapReturns} toggle={toggle('swapReturns')} title="Swap proceeds must come back" help="For contracts you list as swaps: checked against the simulated balance changes.">
             <span>at least</span>
-            <NumberField label="Percent" suffix="%" disabled={!r.swapReturns} value={keep.swapReturns.minReturnPct} onChange={(n) => setValue('swapReturns', 'minReturnPct', n)} />
+            <NumberField label="Percent" suffix="%" disabled={!r.swapReturns} value={r.swapReturns?.minReturnPct ?? keep.swapReturns.minReturnPct} onChange={(n) => setValue('swapReturns', 'minReturnPct', n)} />
           </RuleRow>
         </div>
       </Card>
@@ -374,7 +377,21 @@ function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
         <div class="min-w-0 grow text-[13px]">
           {error ? <ErrorText>{error}</ErrorText> : <span class="text-muted">{dirty ? 'You have unsaved changes.' : 'Rules are saved.'}</span>}
         </div>
-        {dirty && <Button variant="ghost" onClick={() => { setP(structuredClone(base)); setError(''); }}>Discard</Button>}
+        {dirty && (
+          <Button
+            variant="ghost"
+            onClick={() => {
+              keep.newRecipientDelay = structuredClone(base.rules.newRecipientDelay ?? { hours: 24 });
+              keep.outflowLimit = structuredClone(base.rules.outflowLimit ?? { usd: 250000, windowHours: 24 });
+              keep.authorityDelay = structuredClone(base.rules.authorityDelay ?? { hours: 48 });
+              keep.swapReturns = structuredClone(base.rules.swapReturns ?? { minReturnPct: 90 });
+              setP(structuredClone(base));
+              setError('');
+            }}
+          >
+            Discard
+          </Button>
+        )}
         <Button variant="primary" disabled={!dirty} busy={saving} onClick={save}>{s.enforcing ? 'Save as a pending change' : 'Save rules'}</Button>
       </div>
     </>
@@ -525,6 +542,7 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   const [days, setDays] = useState('7');
   /** Which transaction the owner is being walked through, if any. */
   const [guide, setGuide] = useState<string | null>(null);
+  const [discardError, setDiscardError] = useState('');
   const installed = g && s.guard && g.installed.toLowerCase() === s.guard.toLowerCase();
   const GUIDES: Record<string, { title: string; done: string }> = {
     exit: { title: 'Start leaving', done: 'Once it executes, the exit timer starts and this page shows the date the guard steps aside.' },
@@ -564,7 +582,21 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
             <CardHeader title="A rule change is waiting" hint="Your owners approve it in Safe. The co-signer treats it as a change of control, so your delay applies." />
             <div class="flex flex-wrap items-center gap-3 px-5 py-4">
               {open('policy', 'Approve it in Safe', 'primary')}
-              <Button variant="ghost" onClick={async () => { await api(`/api/safes/${s.id}/pending-policy`, { method: 'DELETE' }); await reload(); }}>Discard the change</Button>
+              <Button
+                variant="ghost"
+                onClick={async () => {
+                  setDiscardError('');
+                  try {
+                    await api(`/api/safes/${s.id}/pending-policy`, { method: 'DELETE' });
+                    await reload();
+                  } catch (e: any) {
+                    setDiscardError(e.message);
+                  }
+                }}
+              >
+                Discard the change
+              </Button>
+              <ErrorText>{discardError}</ErrorText>
             </div>
           </Card>
         )}
@@ -647,8 +679,14 @@ function Settings({ s, reload }: { s: any; reload: () => Promise<void> }) {
     return 'Sent. Check the channel.';
   });
   const remove = async () => {
-    await api(`/api/safes/${s.id}`, { method: 'DELETE' });
-    location.hash = '#/';
+    setError('');
+    try {
+      await api(`/api/safes/${s.id}`, { method: 'DELETE' });
+      location.hash = '#/';
+    } catch (e: any) {
+      setError(e.message);
+      setConfirming(false);
+    }
   };
 
   return (

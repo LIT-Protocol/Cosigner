@@ -232,6 +232,15 @@ test('enforce mode: only what the policy allows can leave the Safe', { skip: !re
 
   // 5. A new recipient is held; the hold is timed by the enclave's own receipt.
   const toStranger = safeTx({ to: STRANGER, value: parseEther('1') }, await nonce());
+  // Single-provider dev mode must never mint a first-seen receipt.
+  await testClient.mine({ blocks: 2 });
+  const singleHeld = await runner.run(
+    { chainId: 1, safe, guard },
+    { tx: txToJson(toStranger), policy, history: executed, rpc: { alchemy: rpc.alchemy }, allowSingleProvider: true },
+  );
+  assert.equal(singleHeld.verdict.decision, 'hold');
+  assert.equal(singleHeld.firstSeen, null);
+
   const held = await ask(toStranger);
   assert.equal(held.verdict.decision, 'hold');
   assert.ok(held.firstSeen);
