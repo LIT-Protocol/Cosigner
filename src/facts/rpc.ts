@@ -31,9 +31,11 @@ export interface RpcCall {
   normalize?: (result: any) => unknown;
 }
 
-type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<any>;
+type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<any>;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const timeoutSignal = (ms: number): AbortSignal | undefined =>
+  typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(ms) : undefined;
 
 /** One HTTP request carrying every call. Retries transport and rate-limit failures, not RPC errors. */
 async function batch(fetchFn: FetchLike, p: Provider, calls: RpcCall[]): Promise<unknown[]> {
@@ -43,10 +45,12 @@ async function batch(fetchFn: FetchLike, p: Provider, calls: RpcCall[]): Promise
     if (attempt) await sleep(500 * 3 ** (attempt - 1));
     let json: any;
     try {
+      const signal = timeoutSignal(20_000);
       const res = await fetchFn(p.url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       });
       if (!res.ok) {
         last = `HTTP ${res.status}`;
@@ -110,5 +114,5 @@ export async function commonBlock(fetchFn: FetchLike, providers: Provider[], min
   );
   const min = heads.reduce((a, b) => (a < b ? a : b));
   // One block back, so a provider whose replicas lag slightly still has it.
-  return min - 1n;
+  return min > 0n ? min - 1n : 0n;
 }

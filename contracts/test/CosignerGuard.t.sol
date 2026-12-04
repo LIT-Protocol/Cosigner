@@ -184,7 +184,54 @@ contract CosignerGuardTest is Test {
         guard.setup(cosigner, POLICY, 30 days + 1);
         vm.expectRevert(CosignerGuard.ZeroCosigner.selector);
         guard.setup(address(0), POLICY, 7 days);
+        vm.expectRevert(CosignerGuard.ZeroPolicyHash.selector);
+        guard.setup(cosigner, bytes32(0), 7 days);
         vm.stopPrank();
+    }
+
+    function test_configChangesInvalidatePriorApprovals() public {
+        // Pre-approve a transaction at the next nonce under the old cosigner/policy.
+        bytes32 nextTx = safe.getTransactionHash(
+            recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), safe.nonce() + 1
+        );
+        _approve(nextTx, cosignerKey);
+        assertTrue(guard.approved(address(safe), nextTx));
+
+        // Rotate cosigner: previously approved hash is invalidated.
+        uint256 newKey = 0xC052;
+        bytes memory rotate = abi.encodeCall(CosignerGuard.setCosigner, (vm.addr(newKey)));
+        _approve(_hash(address(guard), 0, rotate, 0), cosignerKey);
+        assertTrue(_exec(address(guard), 0, rotate, 0));
+        assertFalse(guard.approved(address(safe), nextTx));
+        _execReverts(recipient, 1 ether, "", 0, abi.encodeWithSelector(CosignerGuard.NotApproved.selector, nextTx));
+
+        // Changing policy hash also invalidates prior approvals.
+        bytes32 afterPolicyTx = safe.getTransactionHash(
+            recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), safe.nonce() + 1
+        );
+        _approve(afterPolicyTx, newKey);
+        assertTrue(guard.approved(address(safe), afterPolicyTx));
+        bytes memory setPol = abi.encodeCall(CosignerGuard.setPolicyHash, (keccak256("policy-v2")));
+        _approve(_hash(address(guard), 0, setPol, 0), newKey);
+        assertTrue(_exec(address(guard), 0, setPol, 0));
+        assertFalse(guard.approved(address(safe), afterPolicyTx));
+    }
+
+    function test_canReSetupAfterExit() public {
+        _exec(address(guard), 0, abi.encodeCall(CosignerGuard.scheduleDisable, ()), 0);
+        vm.warp(guard.config(address(safe)).disableAt);
+        assertFalse(guard.enforcing(address(safe)));
+
+        uint256 newKey = 0xC053;
+        bytes32 newPolicy = keccak256("policy-v2");
+        assertTrue(_exec(address(guard), 0, abi.encodeCall(CosignerGuard.setup, (vm.addr(newKey), newPolicy, 3 days)), 0));
+        assertTrue(guard.enforcing(address(safe)));
+        CosignerGuard.Config memory cfg = guard.config(address(safe));
+        assertEq(cfg.cosigner, vm.addr(newKey));
+        assertEq(cfg.policyHash, newPolicy);
+        assertEq(cfg.exitDelay, 3 days);
+        assertEq(cfg.disableAt, 0);
+        _execReverts(recipient, 1 ether, "", 0, "");
     }
 
     // ------------------------------------------------------------------ the exit
@@ -277,5 +324,28 @@ contract CosignerGuardTest is Test {
         );
         (ok,,) = SimHelper(helper).run(address(safe), execData, tokens);
         assertFalse(ok);
+    }
+
+    function test_simHelperHandlesLargeBalancesWithoutOverflow() public {
+        Token token = new Token();
+        token.mint(address(safe), type(uint256).max - 100);
+
+        address helper = address(0xC051617E);
+        vm.etch(helper, type(SimHelper).runtimeCode);
+        vm.store(address(safe), bytes32(uint256(4)), bytes32(uint256(1)));
+        vm.store(address(safe), keccak256(abi.encode(helper, uint256(2))), bytes32(uint256(1)));
+        vm.store(address(safe), 0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8, bytes32(0));
+
+        bytes memory inner = abi.encodeCall(Token.transfer, (recipient, 400));
+        bytes memory sig = abi.encodePacked(bytes32(uint256(uint160(helper))), bytes32(0), uint8(1));
+        bytes memory execData = abi.encodeCall(
+            Safe.execTransaction,
+            (address(token), 0, inner, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), sig)
+        );
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(token);
+        (bool ok,, int256[] memory deltas) = SimHelper(helper).run(address(safe), execData, tokens);
+        assertTrue(ok);
+        assertEq(deltas[1], -400);
     }
 }

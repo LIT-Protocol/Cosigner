@@ -13,6 +13,11 @@ function num(v: unknown, what: string, min: number, max: number): number {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) fail(`${what} must be between ${min} and ${max}`);
   return v as number;
 }
+function int(v: unknown, what: string, min: number, max: number): number {
+  const n = num(v, what, min, max);
+  if (!Number.isInteger(n)) fail(`${what} must be a whole number`);
+  return n;
+}
 function text(v: unknown, what: string, max: number): string {
   if (typeof v !== 'string' || v.length === 0 || v.length > max) fail(`${what} must be 1 to ${max} characters`);
   return v as string;
@@ -22,7 +27,11 @@ function price(v: any, what: string): Price {
   if (v?.kind === 'chainlink') return { kind: 'chainlink', feed: address(v.feed, `${what} price feed`) };
   return fail(`${what} price must be fixed or chainlink`);
 }
-const orNull = <T>(v: unknown, f: (v: any) => T): T | null => (v === null || v === undefined ? null : f(v));
+const orNull = <T>(v: unknown, what: string, f: (v: any) => T): T | null => {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) fail(`${what} must be an object or null`);
+  return f(v);
+};
 
 /**
  * Checks a policy from an untrusted source and returns it in its one normal form (lowercase
@@ -43,7 +52,7 @@ export function validatePolicy(input: unknown, chainId: number, safe: Address): 
   const tokens = p.tokens.map((t: any, i: number) => ({
     address: address(t?.address, `token ${i}`),
     symbol: text(t?.symbol, `token ${i} symbol`, 16),
-    decimals: num(t?.decimals, `token ${i} decimals`, 0, 36),
+    decimals: int(t?.decimals, `token ${i} decimals`, 0, 36),
     price: price(t?.price, `token ${i}`),
   }));
   if (new Set(tokens.map((t: any) => t.address)).size !== tokens.length) fail('a token is listed twice');
@@ -52,6 +61,9 @@ export function validatePolicy(input: unknown, chainId: number, safe: Address): 
     return { address: address(a?.address, `allowlist ${i}`), label: text(a?.label, `allowlist ${i} label`, 64), role: a.role };
   });
   if (new Set(allowlist.map((a) => a.address)).size !== allowlist.length) fail('an address is listed twice');
+  const delegatecallTargets: Address[] = p.delegatecallTargets.map((a: unknown, i: number) => address(a, `delegatecall target ${i}`));
+  if (new Set(delegatecallTargets).size !== delegatecallTargets.length) fail('a delegatecall target is listed twice');
+  if (typeof r.blockUnknownDelegatecall !== 'boolean') fail('blockUnknownDelegatecall must be true or false');
 
   return {
     version: 1,
@@ -60,20 +72,20 @@ export function validatePolicy(input: unknown, chainId: number, safe: Address): 
     native: { symbol: text(p.native?.symbol, 'native symbol', 16), price: price(p.native?.price, 'native') },
     tokens,
     allowlist,
-    delegatecallTargets: p.delegatecallTargets.map((a: unknown, i: number) => address(a, `delegatecall target ${i}`)),
+    delegatecallTargets,
     rules: {
-      newRecipientDelay: orNull(r.newRecipientDelay, (v) => ({ hours: num(v.hours, 'new recipient delay', 1, 720) })),
-      outflowLimit: orNull(r.outflowLimit, (v) => ({
+      newRecipientDelay: orNull(r.newRecipientDelay, 'newRecipientDelay', (v) => ({ hours: num(v.hours, 'new recipient delay', 1, 720) })),
+      outflowLimit: orNull(r.outflowLimit, 'outflowLimit', (v) => ({
         usd: num(v.usd, 'outflow limit', 0, 1e12),
         windowHours: num(v.windowHours, 'outflow window', 1, 168),
       })),
-      blockUnknownDelegatecall: r.blockUnknownDelegatecall === true,
-      confirmAbove: orNull(r.confirmAbove, (v) => ({
+      blockUnknownDelegatecall: r.blockUnknownDelegatecall,
+      confirmAbove: orNull(r.confirmAbove, 'confirmAbove', (v) => ({
         usd: num(v.usd, 'confirmation threshold', 0, 1e12),
-        confirmations: num(v.confirmations, 'confirmations', 1, 20),
+        confirmations: int(v.confirmations, 'confirmations', 1, 20),
       })),
-      authorityDelay: orNull(r.authorityDelay, (v) => ({ hours: num(v.hours, 'authority delay', 1, 720) })),
-      swapReturns: orNull(r.swapReturns, (v) => ({ minReturnPct: num(v.minReturnPct, 'swap return', 1, 100) })),
+      authorityDelay: orNull(r.authorityDelay, 'authorityDelay', (v) => ({ hours: num(v.hours, 'authority delay', 1, 720) })),
+      swapReturns: orNull(r.swapReturns, 'swapReturns', (v) => ({ minReturnPct: num(v.minReturnPct, 'swap return', 1, 100) })),
     },
   };
 }

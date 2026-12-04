@@ -49,7 +49,8 @@ contract CosignerGuard {
     uint256 private constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     mapping(address safe => Config) private _config;
-    mapping(address safe => mapping(bytes32 safeTxHash => bool)) public approved;
+    mapping(address safe => uint64) private _generation;
+    mapping(address safe => mapping(uint64 generation => mapping(bytes32 safeTxHash => bool))) private _approved;
 
     event Setup(address indexed safe, address indexed cosigner, bytes32 policyHash, uint32 exitDelay);
     event CosignerChanged(address indexed safe, address indexed cosigner);
@@ -61,6 +62,7 @@ contract CosignerGuard {
     error AlreadySetUp();
     error NotSetUp();
     error ZeroCosigner();
+    error ZeroPolicyHash();
     error BadExitDelay();
     error DisableAlreadyScheduled();
     error NoDisableScheduled();
@@ -69,15 +71,19 @@ contract CosignerGuard {
 
     // ---------------------------------------------------------------- configuration, called by the Safe
 
-    /// @notice First-time configuration. Call from the Safe, in the same batch as `setGuard`.
+    /// @notice First-time configuration, or re-configuration after an exit delay has elapsed.
+    ///         Call from the Safe, in the same batch as `setGuard`.
     function setup(address cosigner, bytes32 policyHash, uint32 exitDelay) external {
         Config storage c = _config[msg.sender];
-        if (c.cosigner != address(0)) revert AlreadySetUp();
+        if (enforcing(msg.sender)) revert AlreadySetUp();
         if (cosigner == address(0)) revert ZeroCosigner();
+        if (policyHash == bytes32(0)) revert ZeroPolicyHash();
         if (exitDelay < MIN_EXIT_DELAY || exitDelay > MAX_EXIT_DELAY) revert BadExitDelay();
         c.cosigner = cosigner;
         c.policyHash = policyHash;
         c.exitDelay = exitDelay;
+        c.disableAt = 0;
+        _generation[msg.sender]++;
         emit Setup(msg.sender, cosigner, policyHash, exitDelay);
     }
 
@@ -86,13 +92,16 @@ contract CosignerGuard {
         if (c.cosigner == address(0)) revert NotSetUp();
         if (cosigner == address(0)) revert ZeroCosigner();
         c.cosigner = cosigner;
+        _generation[msg.sender]++;
         emit CosignerChanged(msg.sender, cosigner);
     }
 
     function setPolicyHash(bytes32 policyHash) external {
         Config storage c = _config[msg.sender];
         if (c.cosigner == address(0)) revert NotSetUp();
+        if (policyHash == bytes32(0)) revert ZeroPolicyHash();
         c.policyHash = policyHash;
+        _generation[msg.sender]++;
         emit PolicyChanged(msg.sender, policyHash);
     }
 
@@ -120,7 +129,7 @@ contract CosignerGuard {
         address cosigner = _config[safe].cosigner;
         if (cosigner == address(0)) revert NotSetUp();
         if (_recover(approvalDigest(safe, safeTxHash), signature) != cosigner) revert BadSignature();
-        approved[safe][safeTxHash] = true;
+        _approved[safe][_generation[safe]][safeTxHash] = true;
         emit Approved(safe, safeTxHash);
     }
 
@@ -137,6 +146,10 @@ contract CosignerGuard {
     }
 
     // ---------------------------------------------------------------- views
+
+    function approved(address safe, bytes32 safeTxHash) external view returns (bool) {
+        return _approved[safe][_generation[safe]][safeTxHash];
+    }
 
     function config(address safe) external view returns (Config memory) {
         return _config[safe];
@@ -173,7 +186,7 @@ contract CosignerGuard {
         ) return;
 
         bytes32 safeTxHash = _safeTxHash(keccak256(data));
-        if (!approved[msg.sender][safeTxHash]) revert NotApproved(safeTxHash);
+        if (!_approved[msg.sender][_generation[msg.sender]][safeTxHash]) revert NotApproved(safeTxHash);
     }
 
     function checkAfterExecution(bytes32, bool) external view {}

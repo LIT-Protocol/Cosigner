@@ -104,9 +104,16 @@ export class Worker {
     const nonce = state.nonce;
 
     // A policy saved under enforcement takes effect once the Safe has registered its hash.
+    // Match the exact pending hash in SQL so a concurrently saved newer pending policy is not promoted by mistake.
     if (safe.pending_policy && state.guard && state.guard.policyHash.toLowerCase() === safe.pending_policy_hash) {
-      safe = { ...safe, policy: safe.pending_policy, policy_hash: safe.pending_policy_hash!, pending_policy: null, pending_policy_hash: null };
-      await this.db.query('update safes set policy = pending_policy, policy_hash = pending_policy_hash, pending_policy = null, pending_policy_hash = null where id = $1', [safe.id]);
+      const updated = await this.db.query(
+        `update safes set policy = $2, policy_hash = $3, pending_policy = null, pending_policy_hash = null
+         where id = $1 and pending_policy_hash = $3`,
+        [safe.id, safe.pending_policy, safe.pending_policy_hash],
+      );
+      if (updated.rowCount === 1) {
+        safe = { ...safe, policy: safe.pending_policy, policy_hash: safe.pending_policy_hash!, pending_policy: null, pending_policy_hash: null };
+      }
     }
     // Threshold, version and modules come from the chain, so they are right for a Safe the Safe
     // Transaction Service has not indexed yet and stay right when the owners change them.
@@ -130,17 +137,25 @@ export class Worker {
       });
     }
 
-    const pending = await this.sts.pending(safe.chain_id, safe.address, nonce, 30);
+    const pendingLimit = 30;
+    const pending = await this.sts.pending(safe.chain_id, safe.address, nonce, pendingLimit);
     const live = new Set<string>();
+    let maxPendingNonce = -1;
     for (const p of pending) {
       // Record only proposals whose fields really hash to what the service says.
-      if (safeTxHash(safe.chain_id, safe.address, txFromJson(p.tx)) !== p.safeTxHash.toLowerCase()) continue;
+      try {
+        if (safeTxHash(safe.chain_id, safe.address, txFromJson(p.tx)) !== p.safeTxHash.toLowerCase()) continue;
+      } catch {
+        continue;
+      }
+      const pNonce = Number(p.tx.nonce);
+      if (pNonce > maxPendingNonce) maxPendingNonce = pNonce;
       live.add(p.safeTxHash.toLowerCase());
       await this.db.query(
         `insert into transactions (safe_id, safe_tx_hash, nonce, tx, proposed_at, confirmations)
          values ($1, $2, $3, $4, $5, $6)
          on conflict (safe_id, safe_tx_hash) do update set confirmations = excluded.confirmations, status = 'queued'`,
-        [safe.id, p.safeTxHash.toLowerCase(), Number(p.tx.nonce), p.tx, p.submissionDate, p.confirmations.length],
+        [safe.id, p.safeTxHash.toLowerCase(), pNonce, p.tx, p.submissionDate, p.confirmations.length],
       );
     }
 
@@ -171,19 +186,17 @@ export class Worker {
         );
       }
     }
+    const pendingTruncated = pending.length >= pendingLimit;
     for (const t of queued) {
-      if (t.nonce >= nonce && !live.has(t.safe_tx_hash)) {
+      if (t.nonce >= nonce && !live.has(t.safe_tx_hash) && (!pendingTruncated || t.nonce < maxPendingNonce)) {
         await this.db.query(`update transactions set status = 'dropped' where id = $1`, [t.id]);
       }
     }
 
     const front = queued.filter((t) => t.nonce === nonce && live.has(t.safe_tx_hash));
-    const due = front.filter((t) => this.isDue(t, safe));
+    const due = front.filter((t) => this.isDue(t, safe, enforcing));
     if (due.length) {
-      const windowHours = safe.policy.rules.outflowLimit?.windowHours ?? 24;
-      const history = (await this.sts.executedSince(safe.chain_id, safe.address, new Date(Date.now() - (windowHours + 2) * 60 * MINUTE)))
-        .filter((p) => p.transactionHash)
-        .map((p) => ({ tx: p.tx, executionTxHash: p.transactionHash! }));
+      const history = await this.windowHistory(safe, nonce);
       for (const t of due) await this.evaluate(safe, t, history, enforcing);
     }
 
@@ -208,12 +221,29 @@ export class Worker {
     }
   }
 
-  private isDue(t: TxRow, safe: SafeRow): boolean {
+  private async windowHistory(safe: SafeRow, nonce: number): Promise<NonNullable<ActionParams['history']>> {
+    if (!safe.policy.rules.outflowLimit) return [];
+    const windowHours = safe.policy.rules.outflowLimit.windowHours;
+    // Match collectFacts' block-based window so slower block times (e.g. Arbitrum) never miss a tx.
+    const nonceThen = await this.chainView.windowStartNonce(safe.chain_id, safe.address, windowHours);
+    if (nonceThen !== null) {
+      if (nonceThen >= nonce) return [];
+      const want = Math.min(50, Math.max(10, nonce - nonceThen + 5));
+      return (await this.sts.recentExecuted(safe.chain_id, safe.address, want))
+        .filter((p) => p.transactionHash && Number(p.tx.nonce) >= nonceThen)
+        .map((p) => ({ tx: p.tx, executionTxHash: p.transactionHash! }));
+    }
+    return (await this.sts.executedSince(safe.chain_id, safe.address, new Date(Date.now() - (windowHours + 6) * 60 * MINUTE)))
+      .filter((p) => p.transactionHash)
+      .map((p) => ({ tx: p.tx, executionTxHash: p.transactionHash! }));
+  }
+
+  private isDue(t: TxRow, safe: SafeRow, enforcing: boolean): boolean {
     if (!t.evaluated_at) return true;
     if (t.policy_hash !== safe.policy_hash) return true;
     const age = Date.now() - t.evaluated_at.getTime();
     if (t.eval_error) return age > MINUTE;
-    if (t.decision === 'sign') return false;
+    if (t.decision === 'sign') return enforcing && !t.result?.approval?.signature;
     // Refused only because something could not be established yet (the Safe service lagging the
     // chain, usually): try again soon.
     if (t.result?.verdict.reasons.some((r) => r.rule === 'facts')) return age > MINUTE / 2;
@@ -235,6 +265,7 @@ export class Worker {
       let hit = this.priorCache.get(key);
       // A found payment never stops being true. A miss is asked again after an hour.
       if (!hit || (!hit.value && Date.now() - hit.at > 60 * MINUTE)) {
+        if (this.priorCache.size > 10_000) this.priorCache.clear();
         hit = { at: Date.now(), value: await this.sts.priorPayment(safe.chain_id, safe.address, recipient as Address) };
         this.priorCache.set(key, hit);
       }

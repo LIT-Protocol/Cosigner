@@ -39,10 +39,12 @@ export function modeOf(s: any): Mode {
 
 /** Saves `value` as a JSON file, for Safe's Transaction Builder. */
 export function download(name: string, value: unknown) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
+  a.href = url;
   a.download = name;
   document.body.append(a);
   a.click();
   a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
