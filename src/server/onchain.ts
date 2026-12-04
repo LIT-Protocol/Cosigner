@@ -4,6 +4,9 @@ import { createPublicClient, createWalletClient, encodeFunctionData, http, parse
 import { privateKeyToAccount } from 'viem/accounts';
 import { chain } from '../chains.js';
 import { GUARD_SLOT } from '../facts/collect.js';
+
+/** keccak256("fallback_manager.handler.address"), where a Safe keeps its fallback handler. */
+const FALLBACK_SLOT = '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5';
 import type { Address, Hex } from '../policy/types.js';
 
 export const guardAbi = parseAbi([
@@ -22,6 +25,7 @@ export const safeAbi = parseAbi([
   'function getOwners() view returns (address[])',
   'function getThreshold() view returns (uint256)',
   'function setGuard(address guard)',
+  'function setFallbackHandler(address handler)',
   'function VERSION() view returns (string)',
   'function getModulesPaginated(address start, uint256 pageSize) view returns (address[] modules, address next)',
 ]);
@@ -42,6 +46,8 @@ export interface SafeState {
   /** Null where the Safe does not report one. */
   version: string | null;
   modules: Address[];
+  /** The Safe's fallback handler, which is what answers for it when it is asked to sign a message. */
+  fallbackHandler: Address;
   guard: GuardState | null;
 }
 
@@ -71,7 +77,7 @@ export class Onchain {
 
   async safeState(chainId: number, safe: Address, guard: Address | null): Promise<SafeState> {
     const c = this.client(chainId);
-    const [nonce, owners, threshold, slot, cfg, version, modules] = await Promise.all([
+    const [nonce, owners, threshold, slot, cfg, version, modules, handler] = await Promise.all([
       c.readContract({ address: safe, abi: safeAbi, functionName: 'nonce' }),
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners' }),
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold' }),
@@ -82,6 +88,7 @@ export class Onchain {
         .readContract({ address: safe, abi: safeAbi, functionName: 'getModulesPaginated', args: ['0x0000000000000000000000000000000000000001', 50n] })
         .then((r) => r[0].map((m) => m.toLowerCase() as Address))
         .catch(() => [] as Address[]),
+      c.getStorageAt({ address: safe, slot: FALLBACK_SLOT }),
     ]);
     return {
       nonce: Number(nonce),
@@ -89,6 +96,7 @@ export class Onchain {
       threshold: Number(threshold),
       version,
       modules,
+      fallbackHandler: `0x${(handler ?? '0x').slice(-40).padStart(40, '0')}` as Address,
       guard: cfg
         ? {
             installed: `0x${(slot ?? '0x').slice(-40).padStart(40, '0')}` as Address,

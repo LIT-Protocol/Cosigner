@@ -121,7 +121,7 @@ export class Worker {
         state.owners,
         state.guard ? JSON.stringify(state.guard) : null,
         nonce,
-        JSON.stringify({ threshold: state.threshold, modules: state.modules, ...(state.version ? { version: state.version } : {}) }),
+        JSON.stringify({ threshold: state.threshold, modules: state.modules, fallbackHandler: state.fallbackHandler, ...(state.version ? { version: state.version } : {}) }),
       ],
     );
     const enforcing = isEnforcing(state.guard, guard, safe.cosigner);

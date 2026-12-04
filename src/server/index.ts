@@ -10,6 +10,7 @@ import { SafeService } from '../safe/sts.js';
 import { Auth, type Who } from './auth.js';
 import { track } from './analytics.js';
 import { connect, migrate } from './db.js';
+import { signatureState } from './gates.js';
 import { clientIp, RateLimit } from './limit.js';
 import { notify, validWebhook } from './notify.js';
 import { isEnforcing, Onchain } from './onchain.js';
@@ -98,6 +99,8 @@ function present(safe: SafeRow & { polled_at?: Date; poll_error?: string; queued
     guard,
     guardState: safe.guard_state,
     enforcing: isEnforcing(safe.guard_state, guard, safe.cosigner),
+    // Whether the owners can sign for the Safe off-chain, where no guard sees it.
+    signatures: guard ? signatureState(guard, safe.info?.fallbackHandler).kind : null,
     policy: safe.policy,
     policyHash: safe.policy_hash,
     pendingPolicy: safe.pending_policy,

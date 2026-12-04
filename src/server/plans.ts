@@ -2,6 +2,7 @@
 // leave, in the format Safe{Wallet}'s Transaction Builder imports.
 import { encodeFunctionData, getAddress, keccak256, toHex, zeroAddress } from 'viem';
 import type { Address, Hex } from '../policy/types.js';
+import { signatureState } from './gates.js';
 import { guardAbi, safeAbi } from './onchain.js';
 import type { SafeRow } from './worker.js';
 
@@ -15,12 +16,26 @@ interface Step {
 
 export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDays = 7) {
   const g = (functionName: any, args: any[] = []) => encodeFunctionData({ abi: guardAbi, functionName, args } as any);
+  const setHandler = (handler: Address) =>
+    encodeFunctionData({ abi: safeAbi, functionName: 'setFallbackHandler', args: [handler] });
+  const signatures = signatureState(guard, safe.info?.fallbackHandler);
   let name: string;
   let steps: Step[];
   switch (kind) {
     case 'enable':
       name = 'Turn on Lit Cosigner';
       steps = [
+        // First, while it still changes nothing: the gate lets signatures through until the guard
+        // is enforcing.
+        ...(signatures.kind === 'open'
+          ? [
+              {
+                to: safe.address,
+                data: setHandler(signatures.gate),
+                what: 'Stop the Safe signing messages off-chain while enforcement is on. Otherwise its owners could sign a token permit that no guard ever sees.',
+              },
+            ]
+          : []),
         {
           to: guard,
           data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
@@ -54,6 +69,9 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
           data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [zeroAddress] }),
           what: 'Remove the guard from the Safe.',
         },
+        ...(signatures.kind === 'blocked'
+          ? [{ to: safe.address, data: setHandler(signatures.restore), what: "Put back Safe's own fallback handler." }]
+          : []),
       ];
       break;
   }

@@ -143,6 +143,13 @@ service's health check path in Railway's settings.
 
 Supported chains: Ethereum, Base, Arbitrum.
 
+While enforcement is on, a Safe cannot sign messages off-chain (EIP-1271). Its owners' signatures on
+a message, such as a token `permit`, never pass a guard, so turning enforcement on also installs
+`SignatureGate` (`contracts/src/SignatureGate.sol`) as the Safe's fallback handler. It answers "not
+valid" to every signature check while the guard is enforcing and hands everything else to Safe's
+own handler. It covers Safes using the stock 1.3.0 or 1.4.1 handler; the dashboard says so when a
+Safe uses another.
+
 Works with Safe 1.3.0 and later. On versions before 1.5, modules already enabled on a Safe are not
 subject to any guard, so check a Safe's modules before relying on this.
 

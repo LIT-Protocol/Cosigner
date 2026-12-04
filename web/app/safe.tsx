@@ -557,6 +557,9 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
                 </p>
               </div>
             </div>
+            {(s.signatures === 'open' || s.signatures === 'unknown') && (
+              <Callout>This Safe can still sign messages off-chain, such as a token permit. Those never pass the guard, so the co-signer does not see them.</Callout>
+            )}
             <div class="flex flex-wrap items-center gap-3">{mode === 'exiting' ? open('cancel-exit', 'Cancel the exit', 'primary') : open('exit', 'Start leaving')}</div>
             <p class="text-[13px] text-muted">Starting an exit never needs the co-signer. We walk you through signing it in Safe.</p>
           </div>
@@ -593,6 +596,8 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   return (
     <>
       <Callout>The guard contract has not been audited. Do not turn enforcement on for a Safe that holds real funds yet.</Callout>
+      {s.signatures === 'open' && <Callout>While enforcement is on, this Safe cannot sign messages off-chain: CoW Swap orders, gasless permits, Snapshot votes and signing in to apps as the Safe. On-chain transactions are unaffected.</Callout>}
+      {s.signatures === 'unknown' && <Callout>This Safe uses a fallback handler we do not recognise, so we cannot stop it signing messages off-chain. A signed token permit would not pass the guard.</Callout>}
       {s.modules?.length > 0 && <Callout>This Safe has {s.modules.length} module{s.modules.length > 1 ? 's' : ''} enabled. On Safe versions before 1.5, modules can move funds without passing any guard. Review them first.</Callout>}
       <SafeGuide
         s={s}
