@@ -29,7 +29,7 @@ export const CHAINS: Record<number, Chain> = {
     usdt: '0xdac17f958d2ee523a2206206994597c13d831ec7',
     weth: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2',
     explorer: 'https://etherscan.io',
-    guard: '0x72f6b6b2388be86137012d7e51b97294bda87490',
+    guard: '0x77327b3d2d5e8dc059f103c2f87bba277af563c6',
   },
   8453: {
     ...network(8453),
@@ -42,7 +42,7 @@ export const CHAINS: Record<number, Chain> = {
     usdt: '0xfde4c96c8593536e31f229ea8f37b2ada2699bb2',
     weth: '0x4200000000000000000000000000000000000006',
     explorer: 'https://basescan.org',
-    guard: '0x72f6b6b2388be86137012d7e51b97294bda87490',
+    guard: '0x77327b3d2d5e8dc059f103c2f87bba277af563c6',
   },
   42161: {
     ...network(42161),
@@ -55,7 +55,7 @@ export const CHAINS: Record<number, Chain> = {
     usdt: '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9',
     weth: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1',
     explorer: 'https://arbiscan.io',
-    guard: '0x72f6b6b2388be86137012d7e51b97294bda87490',
+    guard: '0x77327b3d2d5e8dc059f103c2f87bba277af563c6',
   },
 };
 

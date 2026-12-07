@@ -171,7 +171,7 @@ export async function run(config: ActionConfig, params: ActionParams): Promise<A
         domain: guardDomain(chainId, config.guard),
         types: APPROVAL_TYPES,
         primaryType: 'Approval',
-        message: { safe, safeTxHash: hash, validUntil: BigInt(validUntil) },
+        message: { safe, safeTxHash: hash, validUntil: BigInt(validUntil), generation: guard.generation },
       }),
     };
   }

@@ -44,13 +44,13 @@ contract CosignerGuard {
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 public constant APPROVAL_TYPEHASH =
-        keccak256("Approval(address safe,bytes32 safeTxHash,uint64 validUntil)");
+        keccak256("Approval(address safe,bytes32 safeTxHash,uint64 validUntil,uint64 generation)");
     // keccak256("SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)")
     bytes32 private constant SAFE_TX_TYPEHASH = 0xbb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8;
     uint256 private constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     mapping(address safe => Config) private _config;
-    /// @dev Bumped whenever the Safe's co-signer or policy changes, which voids earlier approvals.
+    /// @dev Bumped whenever configuration changes or an exit is cancelled/disabled, voiding earlier approvals.
     mapping(address safe => uint64) private _generation;
     /// @dev The last second at which each approved Safe transaction may still execute. An approval
     ///      is a judgement made against the chain as it stood, so it does not keep.
@@ -61,15 +61,19 @@ contract CosignerGuard {
     event PolicyChanged(address indexed safe, bytes32 policyHash);
     event DisableScheduled(address indexed safe, uint64 disableAt);
     event DisableCancelled(address indexed safe);
+    event Disabled(address indexed safe);
     event Approved(address indexed safe, bytes32 indexed safeTxHash, uint64 validUntil);
 
     error AlreadySetUp();
     error NotSetUp();
+    error NotEnforcing();
     error ZeroCosigner();
     error ZeroPolicyHash();
     error BadExitDelay();
+    error TimestampOverflow();
     error DisableAlreadyScheduled();
     error NoDisableScheduled();
+    error ApprovalExpired();
     error BadSignature();
     error NotApproved(bytes32 safeTxHash);
 
@@ -114,6 +118,7 @@ contract CosignerGuard {
         Config storage c = _config[msg.sender];
         if (c.cosigner == address(0)) revert NotSetUp();
         if (c.disableAt != 0) revert DisableAlreadyScheduled();
+        if (block.timestamp > type(uint64).max - c.exitDelay) revert TimestampOverflow();
         c.disableAt = uint64(block.timestamp) + c.exitDelay;
         emit DisableScheduled(msg.sender, c.disableAt);
     }
@@ -122,33 +127,52 @@ contract CosignerGuard {
         Config storage c = _config[msg.sender];
         if (c.disableAt == 0) revert NoDisableScheduled();
         c.disableAt = 0;
+        _generation[msg.sender]++;
         emit DisableCancelled(msg.sender);
+    }
+
+    /// @notice Clears this Safe's configuration and voids earlier approvals. While the guard is
+    ///         installed and enforcing this requires co-signer approval; once the guard is removed
+    ///         or the exit delay has passed the Safe can call it directly.
+    function disable() external {
+        if (_config[msg.sender].cosigner == address(0)) revert NotSetUp();
+        delete _config[msg.sender];
+        _generation[msg.sender]++;
+        emit Disabled(msg.sender);
     }
 
     // ---------------------------------------------------------------- approvals, callable by anyone
 
     /// @notice Records the co-signer's approval of one Safe transaction hash. Anyone may relay it.
     /// @param validUntil The last second at which the transaction may execute under this approval.
-    /// @param signature 65 bytes (r, s, v) over the EIP-712 `Approval(safe, safeTxHash, validUntil)`
-    ///        digest.
+    /// @param signature 65 bytes (r, s, v) over the EIP-712
+    ///        `Approval(safe, safeTxHash, validUntil, generation)` digest for the Safe's current
+    ///        generation.
     function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes calldata signature) external {
-        address cosigner = _config[safe].cosigner;
+        Config storage c = _config[safe];
+        address cosigner = c.cosigner;
         if (cosigner == address(0)) revert NotSetUp();
-        if (_recover(approvalDigest(safe, safeTxHash, validUntil), signature) != cosigner) revert BadSignature();
-        uint64 generation = _generation[safe];
+        if (c.disableAt != 0 && block.timestamp >= c.disableAt) revert NotEnforcing();
+        if (validUntil == 0 || validUntil < block.timestamp) revert ApprovalExpired();
+        uint64 gen = _generation[safe];
+        if (_recover(approvalDigest(safe, safeTxHash, validUntil, gen), signature) != cosigner) revert BadSignature();
         // Replaying an older approval cannot cut a newer one short.
-        if (validUntil > _approvedUntil[safe][generation][safeTxHash]) {
-            _approvedUntil[safe][generation][safeTxHash] = validUntil;
+        if (validUntil > _approvedUntil[safe][gen][safeTxHash]) {
+            _approvedUntil[safe][gen][safeTxHash] = validUntil;
+            emit Approved(safe, safeTxHash, validUntil);
         }
-        emit Approved(safe, safeTxHash, validUntil);
     }
 
-    function approvalDigest(address safe, bytes32 safeTxHash, uint64 validUntil) public view returns (bytes32) {
+    function approvalDigest(address safe, bytes32 safeTxHash, uint64 validUntil, uint64 gen)
+        public
+        view
+        returns (bytes32)
+    {
         return keccak256(
             abi.encodePacked(
                 "\x19\x01",
                 domainSeparator(),
-                keccak256(abi.encode(APPROVAL_TYPEHASH, safe, safeTxHash, validUntil))
+                keccak256(abi.encode(APPROVAL_TYPEHASH, safe, safeTxHash, validUntil, gen))
             )
         );
     }
@@ -169,11 +193,17 @@ contract CosignerGuard {
 
     /// @notice True while `safeTxHash` holds an approval that has not lapsed.
     function approved(address safe, bytes32 safeTxHash) external view returns (bool) {
-        return block.timestamp <= approvedUntil(safe, safeTxHash);
+        uint64 until = approvedUntil(safe, safeTxHash);
+        return until != 0 && block.timestamp <= until;
     }
 
     function config(address safe) external view returns (Config memory) {
         return _config[safe];
+    }
+
+    /// @notice Monotonic counter bumped on every configuration change, binding approvals to one epoch.
+    function generation(address safe) external view returns (uint64) {
+        return _generation[safe];
     }
 
     /// @notice True while the guard is blocking unapproved transactions for `safe`.
@@ -186,54 +216,51 @@ contract CosignerGuard {
     // ---------------------------------------------------------------- Safe guard interface
 
     function checkTransaction(
-        address to,
-        uint256 value,
+        address, /* to */
+        uint256, /* value */
         bytes memory data,
-        uint8 operation,
+        uint8, /* operation */
         uint256, /* safeTxGas */
         uint256, /* baseGas */
-        uint256 gasPrice,
+        uint256, /* gasPrice */
         address, /* gasToken */
         address payable, /* refundReceiver */
-        bytes memory, /* signatures */
+        bytes calldata, /* signatures */
         address /* msgSender */
     ) external view {
         if (!enforcing(msg.sender)) return;
 
-        // The exit. It must be a plain call with no gas refund, so it cannot carry value out.
+        // First ten words after the selector: to, value, <data offset>, operation, safeTxGas,
+        // baseGas, gasPrice, gasToken, refundReceiver, <signatures offset>.
+        SafeTxData memory t = abi.decode(msg.data[4:324], (SafeTxData));
+
+        // The exit. It must be a plain call with no gas refund and zero safeTxGas (so the Safe
+        // cannot swallow a revert to advance its nonce), and only while no exit is scheduled.
         if (
-            to == address(this) && operation == 0 && value == 0 && gasPrice == 0 && data.length == 4
+            t.to == address(this) && t.operation == 0 && t.value == 0 && t.safeTxGas == 0 && t.gasPrice == 0
+                && _config[msg.sender].disableAt == 0 && data.length == 4
                 && bytes4(data) == this.scheduleDisable.selector
         ) return;
 
-        bytes32 safeTxHash = _safeTxHash(keccak256(data));
-        // Never approved reads as zero, which is always in the past.
-        if (block.timestamp > approvedUntil(msg.sender, safeTxHash)) revert NotApproved(safeTxHash);
+        // Recomputes the hash the Safe is executing (Safe 1.3.0 and later).
+        // The Safe increments its nonce before it calls the guard.
+        t.dataHash = keccak256(data);
+        t.nonce = ISafe(msg.sender).nonce() - 1;
+        bytes32 safeTxHash = keccak256(
+            abi.encodePacked("\x19\x01", ISafe(msg.sender).domainSeparator(), keccak256(abi.encode(SAFE_TX_TYPEHASH, t)))
+        );
+        uint64 until = approvedUntil(msg.sender, safeTxHash);
+        if (until == 0 || block.timestamp > until) revert NotApproved(safeTxHash);
     }
 
     function checkAfterExecution(bytes32, bool) external view {}
 
     function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == 0xe6d7a83a // Safe Guard (1.3.0 to 1.4.1)
+        return interfaceId == 0xe6d7a83a // Safe Transaction Guard (1.3.0 to 1.5.0)
             || interfaceId == 0x01ffc9a7; // ERC-165
     }
 
     // ---------------------------------------------------------------- internals
-
-    /// @dev Recomputes the hash the Safe is executing (Safe 1.3.0 and later), reading the static
-    ///      arguments of `checkTransaction` straight from calldata. Equivalent to calling
-    ///      `Safe.getTransactionHash` with the nonce the transaction was signed for.
-    function _safeTxHash(bytes32 dataHash) private view returns (bytes32) {
-        // The first ten words after the selector: to, value, <data offset>, operation, safeTxGas,
-        // baseGas, gasPrice, gasToken, refundReceiver, <signatures offset>.
-        SafeTxData memory t = abi.decode(msg.data[4:324], (SafeTxData));
-        t.dataHash = dataHash;
-        // The Safe increments its nonce before it calls the guard.
-        t.nonce = ISafe(msg.sender).nonce() - 1;
-        return keccak256(
-            abi.encodePacked("\x19\x01", ISafe(msg.sender).domainSeparator(), keccak256(abi.encode(SAFE_TX_TYPEHASH, t)))
-        );
-    }
 
     function _recover(bytes32 digest, bytes calldata signature) private pure returns (address) {
         if (signature.length != 65) revert BadSignature();

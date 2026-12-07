@@ -12,6 +12,7 @@ import type { Address, Hex } from '../policy/types.js';
 export const guardAbi = parseAbi([
   'struct Config { address cosigner; uint32 exitDelay; uint64 disableAt; bytes32 policyHash; }',
   'function config(address safe) view returns (Config)',
+  'function generation(address safe) view returns (uint64)',
   'function approvedUntil(address safe, bytes32 safeTxHash) view returns (uint64)',
   'function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes signature)',
   'function setup(address cosigner, bytes32 policyHash, uint32 exitDelay)',
@@ -19,6 +20,7 @@ export const guardAbi = parseAbi([
   'function setCosigner(address cosigner)',
   'function scheduleDisable()',
   'function cancelDisable()',
+  'function disable()',
 ]);
 export const safeAbi = parseAbi([
   'function nonce() view returns (uint256)',

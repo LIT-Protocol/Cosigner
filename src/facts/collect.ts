@@ -65,6 +65,7 @@ const SIM_ABI = [
 ] as const;
 
 const GUARD_CONFIG_SELECTOR = '0x0e68ec95'; // config(address)
+const GUARD_GENERATION_SELECTOR = '0x5a860eca'; // generation(address)
 const NONCE_SELECTOR = '0xaffed0e0';
 const LATEST_ROUND_SELECTOR = '0xfeaf968c';
 const DECIMALS_SELECTOR = '0x313ce567';
@@ -76,6 +77,7 @@ export interface GuardState {
   exitDelay: number;
   disableAt: number;
   policyHash: Hex;
+  generation: bigint;
 }
 
 export interface CollectInput {
@@ -150,6 +152,9 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
   const iGuardSlot = add({ method: 'eth_getStorageAt', params: [safe, GUARD_SLOT, at], normalize: normHex });
   const iGuardCfg = input.guard
     ? add(ethCall(lc(input.guard) as Address, (GUARD_CONFIG_SELECTOR + pad(safe).slice(2)) as Hex))
+    : -1;
+  const iGuardGen = input.guard
+    ? add(ethCall(lc(input.guard) as Address, (GUARD_GENERATION_SELECTOR + pad(safe).slice(2)) as Hex))
     : -1;
 
   // Prices.
@@ -269,6 +274,7 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     exitDelay: 0,
     disableAt: 0,
     policyHash: pad('0x0'),
+    generation: 0n,
   };
   if (iGuardCfg >= 0 && (r[iGuardCfg] as string).length >= 2 + 64 * 4) {
     const [cfg] = decodeAbiParameters(
@@ -289,6 +295,12 @@ export async function collectFacts(input: CollectInput): Promise<Collected> {
     guard.exitDelay = cfg.exitDelay;
     guard.disableAt = Number(cfg.disableAt);
     guard.policyHash = cfg.policyHash;
+  }
+  if (iGuardGen >= 0 && WORD_HEX.test(r[iGuardGen] as string)) {
+    guard.generation = BigInt(r[iGuardGen] as string);
+  }
+  if (guard.cosigner !== '0x0000000000000000000000000000000000000000' && guard.generation === 0n) {
+    problems.push('The guard generation could not be read.');
   }
 
   for (const p of priced) {
