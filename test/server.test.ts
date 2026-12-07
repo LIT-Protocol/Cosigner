@@ -50,7 +50,7 @@ test('clientIp prefers rightmost X-Forwarded-For over spoofable X-Real-IP', () =
   assert.equal(clientIp(fakeReq({}, '127.0.0.1')), '127.0.0.1');
 });
 
-test('plan(enable) uses setup on a fresh Safe and updates config on a previously configured Safe', () => {
+test('plan(enable) uses setup on a fresh or exited Safe and updates config on an actively configured Safe', () => {
   const baseSafe: SafeRow = {
     id: 1,
     chain_id: 8453,
@@ -85,10 +85,32 @@ test('plan(enable) uses setup on a fresh Safe and updates config on a previously
       disableAt: 1_700_000_000,
     },
   };
-  const reenable = plan('enable', exited, GUARD, 7);
+  const reenable = plan('enable', exited, GUARD, 14);
   assert.deepEqual(
     reenable.steps.map((s) => s.data.slice(0, 10)),
+    ['0x8bca14db', '0xe19a9dd9'], // setup (honors new 14-day exitDelay), setGuard
+  );
+
+  const stillExiting: SafeRow = {
+    ...baseSafe,
+    guard_state: {
+      installed: zeroAddress,
+      cosigner: OLD_COSIGNER,
+      policyHash: `0x${'bb'.repeat(32)}` as Hex,
+      exitDelay: 7 * 86400,
+      disableAt: Math.floor(Date.now() / 1000) + 86400,
+    },
+  };
+  const resume = plan('enable', stillExiting, GUARD, 7);
+  assert.deepEqual(
+    resume.steps.map((s) => s.data.slice(0, 10)),
     ['0x02045138', '0x97238b75', '0x9bc58fb3', '0xe19a9dd9'], // setCosigner, setPolicyHash, cancelDisable, setGuard
+  );
+
+  const remove = plan('remove', exited, GUARD);
+  assert.deepEqual(
+    remove.steps.map((s) => s.data.slice(0, 10)),
+    ['0xe19a9dd9', '0x2f2770db'], // setGuard(0), guard.disable()
   );
 });
 

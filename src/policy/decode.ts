@@ -76,6 +76,7 @@ const GUARD_ADMIN: Record<string, string> = {
   '0x97238b75': 'guard.setPolicyHash',
   '0x23dc6d9a': 'guard.scheduleDisable',
   '0x9bc58fb3': 'guard.cancelDisable',
+  '0x2f2770db': 'guard.disable',
 };
 
 const lc = (a: string) => a.toLowerCase();

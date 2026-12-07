@@ -116,4 +116,32 @@ contract SignatureGateTest is Test {
         vm.expectRevert(SignatureGate.NoHandler.selector);
         new SignatureGate(IEnforcing(address(guard)), address(0xdead));
     }
+
+    function test_signaturesResumeAfterGuardIsDisabled() public {
+        _enforce();
+        assertEq(I1271(address(safe)).isValidSignature(MESSAGE, _messageSigs()), bytes4(0xffffffff));
+
+        // Approved removal of the guard followed by guard.disable() restores signatures even while
+        // SignatureGate remains the fallback handler.
+        uint64 until = uint64(block.timestamp + 1 hours);
+        bytes memory removeGuard = abi.encodeWithSignature("setGuard(address)", address(0));
+        bytes32 h = safe.getTransactionHash(
+            address(safe), 0, removeGuard, Enum.Operation.Call, 0, 0, 0, address(0), address(0), safe.nonce()
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0xC051, guard.approvalDigest(address(safe), h, until, guard.generation(address(safe))));
+        guard.approve(address(safe), h, until, abi.encodePacked(r, s, v));
+        _exec(address(safe), removeGuard);
+        _exec(address(guard), abi.encodeCall(CosignerGuard.disable, ()));
+
+        assertEq(I1271(address(safe)).isValidSignature(MESSAGE, _messageSigs()), bytes4(0x1626ba7e));
+    }
+
+    function test_blocksSignaturesUnderStaticcall() public {
+        bytes memory sigs = _messageSigs();
+        _enforce();
+        (bool ok, bytes memory out) =
+            address(safe).staticcall(abi.encodeWithSelector(bytes4(0x1626ba7e), MESSAGE, sigs));
+        assertTrue(ok);
+        assertEq(abi.decode(out, (bytes4)), bytes4(0xffffffff));
+    }
 }

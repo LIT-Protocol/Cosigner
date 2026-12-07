@@ -25,7 +25,9 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
     case 'enable': {
       name = 'Turn on Lit Cosigner';
       const gs = safe.guard_state;
-      const alreadyConfigured = !!gs && gs.cosigner.toLowerCase() !== zeroAddress;
+      const now = Date.now() / 1000;
+      const exited = !!gs && gs.disableAt > 0 && now >= gs.disableAt;
+      const alreadyEnforcing = !!gs && gs.cosigner.toLowerCase() !== zeroAddress && !exited;
       // First, while it still changes nothing: the gate lets signatures through until the guard
       // is enforcing.
       steps =
@@ -38,8 +40,8 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
               },
             ]
           : [];
-      if (alreadyConfigured) {
-        // The guard already has a config for this Safe (e.g. after a prior exit), so update it.
+      if (alreadyEnforcing) {
+        // The guard is still enforcing for this Safe (e.g. configured earlier or exiting), so update it.
         const before = steps.length;
         if (gs.cosigner.toLowerCase() !== safe.cosigner.toLowerCase()) {
           steps.push({ to: guard, data: g('setCosigner', [safe.cosigner]), what: 'Point the guard at this Safe’s co-signer key.' });
@@ -48,7 +50,7 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
           steps.push({ to: guard, data: g('setPolicyHash', [safe.policy_hash]), what: 'Register this Safe’s policy hash.' });
         }
         if (gs.disableAt > 0) {
-          steps.push({ to: guard, data: g('cancelDisable'), what: 'Clear the completed exit so enforcement resumes.' });
+          steps.push({ to: guard, data: g('cancelDisable'), what: 'Cancel the pending exit so enforcement continues.' });
         }
         if (gs.installed.toLowerCase() !== guard.toLowerCase()) {
           steps.push({
@@ -59,18 +61,18 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
         }
         if (steps.length === before) throw new Error('enforcement is already on for this Safe');
       } else {
-        steps.push(
-          {
-            to: guard,
-            data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
-            what: `Register this Safe's co-signer and policy with the guard, with a ${exitDelayDays}-day exit delay.`,
-          },
-          {
+        steps.push({
+          to: guard,
+          data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
+          what: `Register this Safe's co-signer and policy with the guard, with a ${exitDelayDays}-day exit delay.`,
+        });
+        if (!gs || gs.installed.toLowerCase() !== guard.toLowerCase()) {
+          steps.push({
             to: safe.address,
             data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
             what: 'Install the guard. From here every transaction needs the co-signer.',
-          },
-        );
+          });
+        }
       }
       break;
     }
@@ -95,6 +97,9 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
           data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [zeroAddress] }),
           what: 'Remove the guard from the Safe.',
         },
+        ...(safe.guard_state && safe.guard_state.cosigner.toLowerCase() !== zeroAddress
+          ? [{ to: guard, data: g('disable'), what: 'Clear this Safe’s configuration on the guard.' }]
+          : []),
         ...(signatures.kind === 'blocked'
           ? [{ to: safe.address, data: setHandler(signatures.restore), what: "Put back Safe's own fallback handler." }]
           : []),

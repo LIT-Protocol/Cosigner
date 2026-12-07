@@ -37,7 +37,7 @@ const safeAbi = parseAbi([
   'function addOwnerWithThreshold(address owner, uint256 threshold)',
   'function setGuard(address guard)',
 ]);
-const guardAbi = parseAbi(['function scheduleDisable()', 'function setPolicyHash(bytes32 h)']);
+const guardAbi = parseAbi(['function scheduleDisable()', 'function setPolicyHash(bytes32 h)', 'function disable()']);
 const usdc = (n: number) => BigInt(n) * 1_000_000n;
 
 function tx(over: Partial<SafeTx>): SafeTx {
@@ -556,6 +556,11 @@ test('removing the guard is an authority change; starting the exit is not delaye
     data: encodeFunctionData({ abi: guardAbi, functionName: 'setPolicyHash', args: [`0x${'11'.repeat(32)}`] }),
   });
   assert.equal(run(policyChange).decision, 'hold');
+  const disable = tx({ to: GUARD, data: encodeFunctionData({ abi: guardAbi, functionName: 'disable' }) });
+  assert.equal(run(disable).decision, 'hold');
+  assert.deepEqual(decodeEffects(disable, { safe: SAFE, guard: GUARD }), [
+    { kind: 'authority', action: 'guard.disable', target: GUARD.toLowerCase(), exempt: false },
+  ]);
   const exit = tx({ to: GUARD, data: encodeFunctionData({ abi: guardAbi, functionName: 'scheduleDisable' }) });
   assert.equal(run(exit).decision, 'sign');
 });

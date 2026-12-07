@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {Safe} from "safe-smart-account/contracts/Safe.sol";
 import {SafeProxyFactory} from "safe-smart-account/contracts/proxies/SafeProxyFactory.sol";
 import {Enum} from "safe-smart-account/contracts/common/Enum.sol";
@@ -95,9 +95,14 @@ contract CosignerGuardTest is Test {
         _approveUntil(txHash, key, uint64(block.timestamp + 1 hours));
     }
 
+    function _signApproval(bytes32 txHash, uint256 key, uint64 until) internal view returns (bytes memory) {
+        bytes32 digest = guard.approvalDigest(address(safe), txHash, until, guard.generation(address(safe)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
     function _approveUntil(bytes32 txHash, uint256 key, uint64 until) internal {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, guard.approvalDigest(address(safe), txHash, until));
-        guard.approve(address(safe), txHash, until, abi.encodePacked(r, s, v));
+        guard.approve(address(safe), txHash, until, _signApproval(txHash, key, until));
     }
 
     function test_approvalExpires() public {
@@ -129,7 +134,8 @@ contract CosignerGuardTest is Test {
     function test_validUntilIsPartOfWhatIsSigned() public {
         bytes32 txHash = _hash(recipient, 1 ether, "", 0);
         uint64 until = uint64(block.timestamp + 1 hours);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(address(safe), txHash, until));
+        bytes32 digest = guard.approvalDigest(address(safe), txHash, until, guard.generation(address(safe)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, digest);
         vm.expectRevert(CosignerGuard.BadSignature.selector);
         guard.approve(address(safe), txHash, until + 365 days, abi.encodePacked(r, s, v));
     }
@@ -159,7 +165,8 @@ contract CosignerGuardTest is Test {
 
     function test_rejectsApprovalFromWrongKey() public {
         bytes32 txHash = _hash(recipient, 1 ether, "", 0);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ownerKeys[0], guard.approvalDigest(address(safe), txHash, UNTIL));
+        bytes32 digest = guard.approvalDigest(address(safe), txHash, UNTIL, guard.generation(address(safe)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ownerKeys[0], digest);
         vm.expectRevert(CosignerGuard.BadSignature.selector);
         guard.approve(address(safe), txHash, UNTIL, abi.encodePacked(r, s, v));
     }
@@ -174,7 +181,8 @@ contract CosignerGuardTest is Test {
 
     function test_rejectsMalleableSignature() public {
         bytes32 txHash = _hash(recipient, 1 ether, "", 0);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(address(safe), txHash, UNTIL));
+        bytes32 digest = guard.approvalDigest(address(safe), txHash, UNTIL, guard.generation(address(safe)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, digest);
         uint256 n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
         bytes memory flipped = abi.encodePacked(r, bytes32(n - uint256(s)), v == 27 ? uint8(28) : uint8(27));
         vm.expectRevert(CosignerGuard.BadSignature.selector);
@@ -186,7 +194,8 @@ contract CosignerGuardTest is Test {
         address other = address(0x5AFE);
         vm.prank(other);
         guard.setup(cosigner, POLICY, 7 days);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, guard.approvalDigest(other, txHash, UNTIL));
+        bytes32 digest = guard.approvalDigest(other, txHash, UNTIL, guard.generation(other));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, digest);
         guard.approve(other, txHash, UNTIL, abi.encodePacked(r, s, v));
         _execReverts(recipient, 1 ether, "", 0, "");
     }
@@ -301,7 +310,238 @@ contract CosignerGuardTest is Test {
     function test_exitCannotBeRestartedToPushTheDate() public {
         bytes memory schedule = abi.encodeCall(CosignerGuard.scheduleDisable, ());
         _exec(address(guard), 0, schedule, 0);
+        bytes32 txHash = _hash(address(guard), 0, schedule, 0);
+        _execReverts(address(guard), 0, schedule, 0, abi.encodeWithSelector(CosignerGuard.NotApproved.selector, txHash));
+    }
+
+    function test_exitCannotBurnNoncesWithSafeTxGas() public {
+        bytes memory schedule = abi.encodeCall(CosignerGuard.scheduleDisable, ());
+        uint256 startNonce = safe.nonce();
+
+        // Non-zero safeTxGas is never exempt, even before an exit is scheduled (otherwise a tight
+        // outer gas limit could fail scheduleDisable internally, pass GS013, and advance nonce).
+        bytes32 h1 = safe.getTransactionHash(
+            address(guard), 0, schedule, Enum.Operation.Call, 1, 0, 0, address(0), payable(address(0)), startNonce
+        );
+        bytes memory sigs1 = _ownerSigs(h1);
+        vm.expectRevert(abi.encodeWithSelector(CosignerGuard.NotApproved.selector, h1));
+        safe.execTransaction(
+            address(guard), 0, schedule, Enum.Operation.Call, 1, 0, 0, address(0), payable(address(0)), sigs1
+        );
+        assertEq(safe.nonce(), startNonce);
+
+        // Once scheduled, calling scheduleDisable again with safeTxGas > 0 is also blocked before
+        // Safe can swallow DisableAlreadyScheduled and bump nonce.
+        assertTrue(_exec(address(guard), 0, schedule, 0));
+        uint256 afterSchedule = safe.nonce();
+        bytes32 h2 = safe.getTransactionHash(
+            address(guard), 0, schedule, Enum.Operation.Call, 1, 0, 0, address(0), payable(address(0)), afterSchedule
+        );
+        bytes memory sigs2 = _ownerSigs(h2);
+        vm.expectRevert(abi.encodeWithSelector(CosignerGuard.NotApproved.selector, h2));
+        safe.execTransaction(
+            address(guard), 0, schedule, Enum.Operation.Call, 1, 0, 0, address(0), payable(address(0)), sigs2
+        );
+        assertEq(safe.nonce(), afterSchedule);
+    }
+
+    function test_priorSignatureCannotBeReplayedAfterPolicyChange() public {
+        bytes32 txHash = safe.getTransactionHash(
+            recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), safe.nonce() + 1
+        );
+        uint64 until = uint64(block.timestamp + 1 hours);
+        bytes32 oldDigest = guard.approvalDigest(address(safe), txHash, until, guard.generation(address(safe)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, oldDigest);
+        bytes memory sig = abi.encodePacked(r, s, v);
+
+        guard.approve(address(safe), txHash, until, sig);
+        assertTrue(guard.approved(address(safe), txHash));
+
+        // Tighten policy: invalidates stored approval AND prevents replaying the published signature.
+        bytes memory setPol = abi.encodeCall(CosignerGuard.setPolicyHash, (keccak256("policy-v2")));
+        _approve(_hash(address(guard), 0, setPol, 0), cosignerKey);
+        assertTrue(_exec(address(guard), 0, setPol, 0));
+        assertFalse(guard.approved(address(safe), txHash));
+
+        vm.expectRevert(CosignerGuard.BadSignature.selector);
+        guard.approve(address(safe), txHash, until, sig);
+        _execReverts(recipient, 1 ether, "", 0, abi.encodeWithSelector(CosignerGuard.NotApproved.selector, txHash));
+    }
+
+    function test_priorSignatureCannotBeReplayedAfterCosignerRoundTrip() public {
+        bytes32 txHash = safe.getTransactionHash(
+            recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), safe.nonce() + 2
+        );
+        uint64 until = uint64(block.timestamp + 1 hours);
+        bytes32 oldDigest = guard.approvalDigest(address(safe), txHash, until, guard.generation(address(safe)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, oldDigest);
+        bytes memory oldSig = abi.encodePacked(r, s, v);
+
+        // Rotate cosigner A -> B -> A.
+        uint256 keyB = 0xC052;
+        bytes memory toB = abi.encodeCall(CosignerGuard.setCosigner, (vm.addr(keyB)));
+        _approve(_hash(address(guard), 0, toB, 0), cosignerKey);
+        assertTrue(_exec(address(guard), 0, toB, 0));
+
+        bytes memory backToA = abi.encodeCall(CosignerGuard.setCosigner, (cosigner));
+        _approve(_hash(address(guard), 0, backToA, 0), keyB);
+        assertTrue(_exec(address(guard), 0, backToA, 0));
+
+        // Even though cosigner is A again, the epoch changed so oldSig cannot be replayed.
+        vm.expectRevert(CosignerGuard.BadSignature.selector);
+        guard.approve(address(safe), txHash, until, oldSig);
+    }
+
+    function test_cancelDisableAndReSetupInvalidateAndBlockReplay() public {
+        bytes32 nextTx = safe.getTransactionHash(
+            recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), safe.nonce() + 2
+        );
+        uint64 until = uint64(block.timestamp + 10 days);
+        bytes memory sig1 = _signApproval(nextTx, cosignerKey, until);
+        guard.approve(address(safe), nextTx, until, sig1);
+
+        // Schedule and cancel exit: generation bumps, voiding sig1 and blocking replay.
+        assertTrue(_exec(address(guard), 0, abi.encodeCall(CosignerGuard.scheduleDisable, ()), 0));
+        bytes memory cancel = abi.encodeCall(CosignerGuard.cancelDisable, ());
+        _approve(_hash(address(guard), 0, cancel, 0), cosignerKey);
+        assertTrue(_exec(address(guard), 0, cancel, 0));
+        assertFalse(guard.approved(address(safe), nextTx));
+        vm.expectRevert(CosignerGuard.BadSignature.selector);
+        guard.approve(address(safe), nextTx, until, sig1);
+
+        // Exit completely, then re-setup with the SAME cosigner: old signature still cannot replay.
+        bytes32 laterTx = safe.getTransactionHash(
+            recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), safe.nonce() + 2
+        );
+        bytes memory sig2 = _signApproval(laterTx, cosignerKey, until);
+        guard.approve(address(safe), laterTx, until, sig2);
+
+        assertTrue(_exec(address(guard), 0, abi.encodeCall(CosignerGuard.scheduleDisable, ()), 0));
+        vm.warp(guard.config(address(safe)).disableAt);
+        assertTrue(_exec(address(guard), 0, abi.encodeCall(CosignerGuard.setup, (cosigner, POLICY, 3 days)), 0));
+        assertFalse(guard.approved(address(safe), laterTx));
+        vm.expectRevert(CosignerGuard.BadSignature.selector);
+        guard.approve(address(safe), laterTx, until, sig2);
+    }
+
+    function test_approveRejectsExpiredAndExitedSafes() public {
+        bytes32 txHash = _hash(recipient, 1 ether, "", 0);
+
+        // Zero validUntil rejected.
+        bytes memory sig0 = _signApproval(txHash, cosignerKey, 0);
+        vm.expectRevert(CosignerGuard.ApprovalExpired.selector);
+        guard.approve(address(safe), txHash, 0, sig0);
+
+        // Already-expired validUntil rejected.
+        vm.warp(1000);
+        uint64 past = uint64(block.timestamp - 1);
+        bytes memory sigPast = _signApproval(txHash, cosignerKey, past);
+        vm.expectRevert(CosignerGuard.ApprovalExpired.selector);
+        guard.approve(address(safe), txHash, past, sigPast);
+
+        // Exited Safe rejected.
+        assertTrue(_exec(address(guard), 0, abi.encodeCall(CosignerGuard.scheduleDisable, ()), 0));
+        vm.warp(guard.config(address(safe)).disableAt);
+        uint64 future = uint64(block.timestamp + 1 hours);
+        bytes memory sigFuture = _signApproval(txHash, cosignerKey, future);
+        vm.expectRevert(CosignerGuard.NotEnforcing.selector);
+        guard.approve(address(safe), txHash, future, sigFuture);
+    }
+
+    function test_olderApprovalReplayDoesNotEmitEvent() public {
+        bytes32 txHash = _hash(recipient, 1 ether, "", 0);
+        uint64 later = uint64(block.timestamp + 2 hours);
+        uint64 earlier = uint64(block.timestamp + 1 hours);
+        _approveUntil(txHash, cosignerKey, later);
+
+        vm.recordLogs();
+        _approveUntil(txHash, cosignerKey, earlier);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 0);
+        assertEq(guard.approvedUntil(address(safe), txHash), later);
+    }
+
+    function test_disableRequiresApprovalWhileInstalledAndResetsAfterRemoval() public {
+        bytes memory disableCall = abi.encodeCall(CosignerGuard.disable, ());
+        // While guard is installed and enforcing, disable() requires approval.
+        _execReverts(address(guard), 0, disableCall, 0, "");
+
+        // Removing the guard via approved setGuard(0) lets the Safe call disable() directly to
+        // wipe stale config and immediately re-setup with a different exit delay.
+        bytes memory removeGuard = abi.encodeWithSignature("setGuard(address)", address(0));
+        _approve(_hash(address(safe), 0, removeGuard, 0), cosignerKey);
+        assertTrue(_exec(address(safe), 0, removeGuard, 0));
+
+        // Still configured until disable() is called.
+        assertTrue(guard.enforcing(address(safe)));
+        uint64 genBefore = guard.generation(address(safe));
+        assertTrue(_exec(address(guard), 0, disableCall, 0));
+        assertFalse(guard.enforcing(address(safe)));
+        assertEq(guard.config(address(safe)).cosigner, address(0));
+        assertEq(guard.config(address(safe)).policyHash, bytes32(0));
+        assertEq(guard.config(address(safe)).exitDelay, 0);
+        assertEq(guard.config(address(safe)).disableAt, 0);
+        assertEq(guard.generation(address(safe)), genBefore + 1);
+
+        // Calling disable() again when not set up reverts.
+        vm.prank(address(safe));
+        vm.expectRevert(CosignerGuard.NotSetUp.selector);
+        guard.disable();
+
+        // Can immediately setup again with a new exitDelay (e.g. 2 days).
+        assertTrue(_exec(address(guard), 0, abi.encodeCall(CosignerGuard.setup, (cosigner, POLICY, 2 days)), 0));
+        assertEq(guard.config(address(safe)).exitDelay, 2 days);
+    }
+
+    function test_unapprovedAtTimestampZeroIsBlocked() public {
+        vm.warp(0);
+        bytes32 txHash = _hash(recipient, 1 ether, "", 0);
+        assertFalse(guard.approved(address(safe), txHash));
+        _execReverts(recipient, 1 ether, "", 0, abi.encodeWithSelector(CosignerGuard.NotApproved.selector, txHash));
+    }
+
+    function test_scheduleDisableTimestampOverflowReverts() public {
+        vm.warp(uint256(type(uint64).max) - 1 days);
+        bytes memory schedule = abi.encodeCall(CosignerGuard.scheduleDisable, ());
         _execReverts(address(guard), 0, schedule, 0, bytes("GS013"));
+    }
+
+    function test_supportsInterface() public view {
+        assertTrue(guard.supportsInterface(0xe6d7a83a));
+        assertTrue(guard.supportsInterface(0x01ffc9a7));
+        assertFalse(guard.supportsInterface(0xffffffff));
+        assertFalse(guard.supportsInterface(0x12345678));
+    }
+
+    function testFuzz_hashMatchesSafeAcrossAllFields(
+        uint96 value,
+        bytes memory data,
+        bool isDelegate,
+        uint64 safeTxGas,
+        uint64 baseGas,
+        uint64 gasPrice,
+        address gasToken,
+        address refundReceiver
+    ) public {
+        Enum.Operation op = isDelegate ? Enum.Operation.DelegateCall : Enum.Operation.Call;
+        uint256 n = safe.nonce();
+        bytes32 expected = safe.getTransactionHash(
+            recipient, value, data, op, safeTxGas, baseGas, gasPrice, gasToken, payable(refundReceiver), n
+        );
+        // Simulate Safe having incremented nonce before calling guard.checkTransaction.
+        vm.store(address(safe), bytes32(uint256(5)), bytes32(n + 1));
+
+        vm.prank(address(safe));
+        vm.expectRevert(abi.encodeWithSelector(CosignerGuard.NotApproved.selector, expected));
+        guard.checkTransaction(
+            recipient, value, data, uint8(op), safeTxGas, baseGas, gasPrice, gasToken, payable(refundReceiver), "", address(this)
+        );
+
+        _approve(expected, cosignerKey);
+        vm.prank(address(safe));
+        guard.checkTransaction(
+            recipient, value, data, uint8(op), safeTxGas, baseGas, gasPrice, gasToken, payable(refundReceiver), "", address(this)
+        );
     }
 
     function test_cancelExitNeedsApproval() public {
