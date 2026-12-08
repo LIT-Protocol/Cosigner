@@ -11,6 +11,7 @@ import { safeTxHash } from '../safe/hash.js';
 import type { SafeService } from '../safe/sts.js';
 import { track } from './analytics.js';
 import type { Db } from './db.js';
+import type { WatchHealth } from './watch-health.js';
 import { notify } from './notify.js';
 import { isEnforcing, type GuardState, type Onchain } from './onchain.js';
 
@@ -59,6 +60,7 @@ export interface WorkerConfig {
   recheckSeconds: number;
   /** Where the dashboard lives, for links in alerts. */
   publicOrigin: string;
+  watchHealth?: WatchHealth;
 }
 
 const MINUTE = 60_000;
@@ -223,6 +225,9 @@ export class Worker {
         }
       }
     }
+    await this.cfg.watchHealth?.afterPoll(safe.chain_id, safe.address, nonce, this.runner, this.cfg.rpc)
+      .catch((error) => console.error('Watch health check failed:', error));
+
   }
 
   private async windowHistory(safe: SafeRow, nonce: number): Promise<NonNullable<ActionParams['history']>> {

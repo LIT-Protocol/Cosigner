@@ -96,5 +96,6 @@ export function runnerFromEnv(env = process.env): Runner {
       usageKey: env.LIT_USAGE_API_KEY,
     });
   }
+  if (env.NODE_ENV === 'production') throw new Error('Production requires LIT_USAGE_API_KEY');
   return localRunner();
 }

@@ -16,6 +16,7 @@ import { notify, validWebhook } from './notify.js';
 import { isEnforcing, Onchain } from './onchain.js';
 import { plan, type PlanKind } from './plans.js';
 import { findSafe, HISTORY_LIMIT, scanSafe, type ScanReport } from './scan.js';
+import { configuredSafes, safeRef, WatchHealth } from './watch-health.js';
 import { Worker, type SafeRow } from './worker.js';
 
 const env = process.env;
@@ -33,7 +34,11 @@ const auth = new Auth(db, need('ADMIN_TOKEN'), origin);
 const sts = new SafeService(env.SAFE_API_KEY);
 const runner = runnerFromEnv();
 const chainView = new Onchain(need('ALCHEMY_API_KEY'), env.RELAYER_PRIVATE_KEY as Hex | undefined);
-const pollSeconds = posInt(env.POLL_SECONDS, 60, 5);
+const pollSeconds = posInt(env.POLL_SECONDS, 300, 5);
+const enforcementSafes = configuredSafes(env.ENFORCEMENT_TEST_SAFES);
+const monitorSafes = configuredSafes(env.WATCH_MONITOR_SAFE);
+if (monitorSafes.size > 1) throw new Error('WATCH_MONITOR_SAFE takes one Safe');
+const watchHealth = new WatchHealth([...monitorSafes][0] ?? '', pollSeconds);
 const guards: Record<number, Address | null> = Object.fromEntries(
   Object.values(CHAINS).map((c) => [c.id, ((env[`GUARD_ADDRESS_${c.id}`] as Address | undefined) ?? c.guard)?.toLowerCase() as Address | null ?? null]),
 );
@@ -41,6 +46,7 @@ const worker = new Worker(db, sts, runner, chainView, {
   rpc: { alchemy: env.ALCHEMY_API_KEY, infura: env.INFURA_API_KEY },
   recheckSeconds: posInt(env.RECHECK_SECONDS, 900, 30),
   publicOrigin: origin.origin,
+  watchHealth,
 });
 const MAX_SAFES_PER_OWNER = posInt(env.MAX_SAFES_PER_OWNER, 5);
 /** Fresh exposure reports per day. Each costs one Safe Transaction Service request. */
@@ -116,6 +122,8 @@ function present(safe: SafeRow & { polled_at?: Date; poll_error?: string; queued
     nonce: safe.nonce,
     guard,
     guardState: safe.guard_state,
+    enableAllowed: enforcementSafes.has(safeRef(safe.chain_id, safe.address)),
+    pollStale: !safe.polled_at || Date.now() - safe.polled_at.getTime() > 3 * pollSeconds * 1000,
     enforcing: isEnforcing(safe.guard_state, guard, safe.cosigner),
     // Whether the owners can sign for the Safe off-chain, where no guard sees it.
     signatures: guard ? signatureState(guard, safe.info?.fallbackHandler).kind : null,
@@ -319,6 +327,9 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     if (!guard) throw new HttpError(400, `the guard is not deployed on ${chain(safe.chain_id).name} yet`);
     const kind = m[3] as PlanKind;
     if (!['enable', 'policy', 'exit', 'cancel-exit', 'remove'].includes(kind)) throw new HttpError(404, 'not found');
+    if (kind === 'enable' && !enforcementSafes.has(safeRef(safe.chain_id, safe.address))) {
+      throw new HttpError(403, 'Enforcement is available only for designated test Safes.');
+    }
     const days = Math.min(30, Math.max(1, Math.round(Number(url.searchParams.get('exitDays') ?? 7) || 7)));
     try {
       return plan(kind, safe, guard, days);
@@ -426,6 +437,11 @@ const server = createServer(async (req, res) => {
       url = new URL(req.url ?? '/', 'http://localhost');
     } catch {
       throw new HttpError(400, 'bad request URL');
+    }
+    if (url.pathname === '/health/watch') {
+      await db.query('select 1');
+      const status = watchHealth.status();
+      return send(res, status.ok ? 200 : 503, status);
     }
     if (url.pathname === '/health') {
       await db.query('select 1');

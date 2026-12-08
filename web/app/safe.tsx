@@ -58,6 +58,7 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
           <Badge>{s.chain}</Badge>
           <Address value={s.address} full href={`${s.explorer}/address/${s.address}`} />
         </div>
+        {s.pollStale && !s.pollError && <Callout tone="bad">The worker is behind. Queued proposals and verdicts may be out of date.</Callout>}
         {(error || s.pollError) && <div class="mt-3"><Callout tone="bad">Could not refresh: {error || s.pollError}</Callout></div>}
       </div>
 
@@ -230,7 +231,7 @@ function Activity({ s }: { s: any }) {
         {queue.length ? (
           <ul class="divide-y divide-line">{queue.map((t: any) => <TxRow key={t.safe_tx_hash} t={t} s={s} />)}</ul>
         ) : (
-          <Empty icon="queue" title="Nothing is waiting to be signed">Propose a transaction in Safe and it shows up here within a minute.</Empty>
+          <Empty icon="queue" title="Nothing is waiting to be signed">Propose a transaction in Safe. It appears after the next check.</Empty>
         )}
       </Card>
       {past.length > 0 && (
@@ -624,6 +625,9 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
         {active}
       </>
     );
+  }
+  if (!s.enableAllowed) {
+    return <Card><Empty icon="shield" title="Enforcement is in private testing">Watch is active for this Safe. <a class="text-accent underline" href="/pricing#access">Request enforcement access</a></Empty></Card>;
   }
   return (
     <>
