@@ -141,6 +141,21 @@ The `Dockerfile` builds the dashboard and starts the service. It needs a Postgre
 variables in `.env.example`. Migrations run at start. `GET /health` answers when it is up; set it as the
 service's health check path in Railway's settings.
 
+Watch polls every five minutes by default. Owners can also use **Check now**. Set
+`ENFORCEMENT_TEST_SAFES` to a comma-separated list of `chainId:0xAddress` entries to offer
+enable plans for specific test Safes. An empty list opens Watch only. Existing owners can
+still manage policy, exit, and remove their guard. Designate the Safe before running a live
+enforcement rehearsal.
+
+Set `WATCH_MONITOR_SAFE` to one enrolled test Safe in the same format. After a successful
+queue poll, the worker evaluates a zero-value simulated transaction in Lit at most once every
+15 minutes. It uses the current release, two RPC providers and a guardless policy evaluation.
+The check works with an empty queue. `GET /health/watch` returns 503 until the first expected
+verdict and when the last one is older than 15 minutes plus three poll intervals (30 minutes
+by default). Keep the Railway startup check on `/health`. A scheduled GitHub Actions check
+reads `/health/watch` every 15 minutes and posts failures to `COSIGNER_OPERATOR_WEBHOOK`,
+a repository Actions secret containing the operator Slack or Discord webhook.
+
 Supported chains: Ethereum, Base, Arbitrum.
 
 While enforcement is on, a Safe cannot sign messages off-chain (EIP-1271). Its owners' signatures on

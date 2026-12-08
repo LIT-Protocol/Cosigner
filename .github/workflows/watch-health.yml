@@ -1,0 +1,33 @@
+name: Production Watch health
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verdict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require a recent successful Lit verdict
+        run: |
+          set -o pipefail
+          curl --silent --show-error --fail --max-time 15 --retry 2 https://cosigner.litprotocol.com/health/watch |
+            jq -e '.ok == true and (.lastVerdictAt | type == "string")'
+      - name: Alert the Cosigner operator channel
+        if: failure()
+        env:
+          OPERATOR_WEBHOOK: ${{ secrets.COSIGNER_OPERATOR_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node --input-type=module <<'JS'
+          const url = new URL(process.env.OPERATOR_WEBHOOK);
+          const message = 'Cosigner Watch health check failed. Check the latest test Safe verdict and worker logs. ' + process.env.RUN_URL;
+          const discord = ['discord.com', 'discordapp.com'].includes(url.hostname);
+          const response = await fetch(url, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(discord ? { content: message } : { text: message }),
+          });
+          if (!response.ok) throw new Error('Operator webhook returned ' + response.status);
+          JS
