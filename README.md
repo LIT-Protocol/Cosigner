@@ -33,6 +33,23 @@ What keeps this honest:
 - **The owners can leave.** `scheduleDisable()` needs no co-signer approval. After the exit delay
   the guard lets everything through.
 
+## Uninstalling
+
+The dashboard walks owners through it: open the Safe's **Enforcement** tab and click **Uninstall
+the guard**. It takes two Safe transactions with the exit delay between them, and neither needs
+the co-signer.
+
+1. **Start the exit.** The Safe calls `scheduleDisable()` on the guard. It must be a plain call
+   with zero value, zero `safeTxGas` and no gas refund.
+2. **Wait out the exit delay** chosen when enforcement was turned on. The rules stay enforced
+   until it passes. `cancelDisable()` cancels the exit, with co-signer approval.
+3. **Remove the guard.** The Safe calls `setGuard(address(0))` on itself, then `disable()` on the
+   guard to clear its configuration. If enabling replaced the Safe's fallback handler, the same
+   batch puts the original back.
+
+The dashboard only builds these transactions as Transaction Builder files. Owners can make the
+same calls from Safe directly if the service is unavailable.
+
 ## The rules
 
 | Rule | What it does |

@@ -539,6 +539,43 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
   );
 }
 
+/** "7 days", or hours when the delay is under a day. */
+const waitText = (seconds: number) => {
+  const n = seconds >= 86400 ? Math.round(seconds / 86400) : Math.max(1, Math.round(seconds / 3600));
+  return `${n} ${seconds >= 86400 ? 'day' : 'hour'}${n === 1 ? '' : 's'}`;
+};
+
+/** The three stages of taking the guard off a Safe. `at` is the one the owner is on. */
+function UninstallSteps({ at, g }: { at: 1 | 2 | 3; g: any }) {
+  const until = g?.disableAt ? new Date(g.disableAt * 1000).toLocaleString() : '';
+  const stages = [
+    { title: 'Start the exit', body: 'One transaction, signed by your owners in Safe. It never needs the co-signer.' },
+    {
+      title: at === 1 ? `Wait ${waitText(g?.exitDelay ?? 0)}` : 'Wait out the exit delay',
+      body: at === 2 ? `The guard stops enforcing on ${until}. Until then every transaction still needs the co-signer.` : at === 3 ? 'The delay has passed. The guard no longer blocks anything.' : 'The rules stay enforced during the wait, so nobody can rush the guard off your Safe.',
+    },
+    { title: 'Remove the guard', body: 'A second transaction takes the guard off your Safe. Come back to this page for it.' },
+  ];
+  return (
+    <ol class="flex w-full flex-col gap-3 rounded-lg bg-raised px-4 py-3.5">
+      {stages.map((x, i) => {
+        const n = i + 1;
+        return (
+          <li class="flex gap-3" aria-current={n === at ? 'step' : undefined}>
+            <span class={cx('mt-0.5 grid size-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold tabular-nums', n < at ? 'bg-good/12 text-good' : n === at ? 'bg-accent text-accent-fg' : 'bg-line-strong text-muted')}>
+              {n < at ? <Icon name="check" class="size-3" /> : n}
+            </span>
+            <div class={cx(n > at && 'opacity-70')}>
+              <div class="text-[13.5px] font-medium">{x.title}</div>
+              <div class="text-[13px] text-muted">{x.body}</div>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   const g = s.guardState;
   const mode = modeOf(s);
@@ -547,14 +584,39 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   const [guide, setGuide] = useState<string | null>(null);
   const [discardError, setDiscardError] = useState('');
   const installed = g && s.guard && g.installed.toLowerCase() === s.guard.toLowerCase();
-  const GUIDES: Record<string, { title: string; done: string }> = {
-    exit: { title: 'Start leaving', done: 'Once it executes, the exit timer starts and this page shows the date the guard steps aside.' },
+  const GUIDES: Record<string, { title: string; done: string; before?: GuideStep }> = {
+    exit: {
+      title: 'Uninstall the guard',
+      done: 'Once it executes, the exit timer starts and this page shows the date the guard steps aside. Come back then to remove it.',
+      before: {
+        title: 'How uninstalling works',
+        body: (
+          <>
+            <p class="text-[13.5px] text-muted">Taking the guard off your Safe takes two transactions with a wait between them. The co-signer cannot block either one.</p>
+            <UninstallSteps at={1} g={g} />
+            <p class="text-[13.5px] text-muted">The next steps walk you through the first transaction. You can cancel the exit at any point during the wait.</p>
+          </>
+        ),
+      },
+    },
     'cancel-exit': { title: 'Cancel the exit', done: 'Once it executes, the exit is cancelled and enforcement carries on.' },
     policy: { title: 'Approve the rule change', done: 'Once it executes, the new rules are the ones enforced.' },
-    remove: { title: 'Remove the guard', done: 'Once it executes, the guard is gone from your Safe.' },
+    remove: {
+      title: 'Remove the guard',
+      done: 'Once it executes, the guard is gone from your Safe and Lit Cosigner goes back to watching only.',
+      before: {
+        title: 'The last step',
+        body: (
+          <>
+            <p class="text-[13.5px] text-muted">The exit delay has passed, so this transaction needs no co-signer approval. It takes the guard off your Safe and clears its settings.</p>
+            <UninstallSteps at={3} g={g} />
+          </>
+        ),
+      },
+    },
   };
   const open = (kind: string, label: string, variant: 'primary' | 'secondary' = 'secondary') => <Button variant={variant} onClick={() => setGuide(kind)}>{label}</Button>;
-  const active = guide && GUIDES[guide] ? <SafeGuide key={guide} s={s} kind={guide} title={GUIDES[guide]!.title} done={GUIDES[guide]!.done} reload={reload} onClose={() => setGuide(null)} /> : null;
+  const active = guide && GUIDES[guide] ? <SafeGuide key={guide} s={s} kind={guide} title={GUIDES[guide]!.title} before={GUIDES[guide]!.before} done={GUIDES[guide]!.done} reload={reload} onClose={() => setGuide(null)} /> : null;
 
   if (!s.guard) {
     return <Card><Empty icon="shield" title={`Enforcement is not available on ${s.chain} yet`}>The guard contract is not deployed there, so this Safe can only be watched for now.</Empty></Card>;
@@ -579,8 +641,13 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
             {(s.signatures === 'open' || s.signatures === 'unknown') && (
               <Callout>This Safe can still sign messages off-chain, such as a token permit. Those never pass the guard, so the co-signer does not see them.</Callout>
             )}
-            <div class="flex flex-wrap items-center gap-3">{mode === 'exiting' ? open('cancel-exit', 'Cancel the exit', 'primary') : open('exit', 'Start leaving')}</div>
-            <p class="text-[13px] text-muted">Starting an exit never needs the co-signer. We walk you through signing it in Safe.</p>
+            {mode === 'exiting' && <UninstallSteps at={2} g={g} />}
+            <div class="flex flex-wrap items-center gap-3">{mode === 'exiting' ? open('cancel-exit', 'Cancel the exit') : open('exit', 'Uninstall the guard')}</div>
+            <p class="text-[13px] text-muted">
+              {mode === 'exiting'
+                ? 'Nothing to do until then. When the delay has passed, this page shows the transaction that removes the guard.'
+                : `Uninstalling never needs the co-signer. It takes two transactions and a ${waitText(g.exitDelay)} wait, and we walk you through both in Safe.`}
+            </p>
           </div>
         </Card>
         {s.pendingPolicyHash && (
@@ -617,8 +684,9 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
           <div class="flex flex-col items-start gap-4 p-5">
             <div>
               <h2 class="text-[15px] font-semibold tracking-tight">The exit delay has passed</h2>
-              <p class="text-muted">The guard no longer blocks anything and can be removed from the Safe.</p>
+              <p class="text-muted">The guard no longer blocks anything. One more transaction takes it off your Safe.</p>
             </div>
+            <UninstallSteps at={3} g={g} />
             {open('remove', 'Remove the guard', 'primary')}
           </div>
         </Card>
@@ -716,7 +784,7 @@ function Settings({ s, reload }: { s: any; reload: () => Promise<void> }) {
         </div>
       </Card>
       <Card class="border-bad/30">
-        <CardHeader title="Stop watching this Safe" hint={s.enforcing ? 'The guard is enforcing. If you stop watching, no approvals are issued and the Safe is stuck until your owners exit.' : 'Removes the Safe and its history from Lit Cosigner. Nothing changes on-chain.'} />
+        <CardHeader title="Stop watching this Safe" hint={s.enforcing ? <>The guard is enforcing. If you stop watching, no approvals are issued and the Safe is stuck until your owners exit. <a class="underline" href={`#/safe/${s.id}/enforcement`}>Uninstall the guard</a> first.</> : 'Removes the Safe and its history from Lit Cosigner. Nothing changes on-chain.'} />
         <div class="flex flex-wrap items-center gap-3 px-5 py-4">
           {confirming ? (
             <>
