@@ -7,7 +7,7 @@ import { txFromJson } from '../policy/canonical.js';
 import { decodeEffects } from '../policy/decode.js';
 import type { Address, Hex } from '../policy/types.js';
 import type { ProposedTx } from '../safe/sts.js';
-import { safeAbi } from './onchain.js';
+import { guardAbi, safeAbi } from './onchain.js';
 
 const FALLBACK_SLOT = '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5';
 const SENTINEL = '0x0000000000000000000000000000000000000001';
@@ -135,7 +135,7 @@ export async function scanSafe(
   const c = chain(chainId);
   const read = <T>(p: Promise<T>) => p.catch(() => null);
   const balance = (token: Address) => read(client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [address] }));
-  const [owners, threshold, nonce, version, modules, guardWord, fallbackWord, native, usdc, usdt, weth, round] = await Promise.all([
+  const [owners, threshold, nonce, version, modules, guardWord, fallbackWord, cosignerEnforcing, native, usdc, usdt, weth, round] = await Promise.all([
     read(client.readContract({ address, abi: safeAbi, functionName: 'getOwners' })),
     read(client.readContract({ address, abi: safeAbi, functionName: 'getThreshold' })),
     read(client.readContract({ address, abi: safeAbi, functionName: 'nonce' })),
@@ -144,6 +144,7 @@ export async function scanSafe(
       .then((list) => list ?? read(client.readContract({ address, abi: oldModulesAbi, functionName: 'getModules' }))),
     read(client.getStorageAt({ address, slot: GUARD_SLOT as Hex })),
     read(client.getStorageAt({ address, slot: FALLBACK_SLOT })),
+    cosignerGuard ? read(client.readContract({ address: cosignerGuard, abi: guardAbi, functionName: 'enforcing', args: [address] })) : Promise.resolve(null),
     read(client.getBalance({ address })),
     balance(c.usdc),
     balance(c.usdt),
@@ -175,7 +176,7 @@ export async function scanSafe(
     version,
     modules: (modules ?? []).map((m) => m.toLowerCase() as Address),
     guard,
-    cosigner: !!guard && !!cosignerGuard && guard.toLowerCase() === cosignerGuard.toLowerCase(),
+    cosigner: !!guard && !!cosignerGuard && guard.toLowerCase() === cosignerGuard.toLowerCase() && cosignerEnforcing === true,
     fallbackHandler: slotAddress(fallbackWord ?? undefined),
     nonce: Number(nonce),
   };

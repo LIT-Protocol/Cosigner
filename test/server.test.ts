@@ -8,10 +8,13 @@ import { defaultPolicy } from '../src/policy/defaults.js';
 import type { Address, Hex, SafeTx } from '../src/policy/types.js';
 import { safeTxHash } from '../src/safe/hash.js';
 import { Auth } from '../src/server/auth.js';
+import { signatureState } from '../src/server/gates.js';
 import { clientIp } from '../src/server/limit.js';
 import { notify } from '../src/server/notify.js';
+import { slotAddr } from '../src/server/onchain.js';
 import { plan } from '../src/server/plans.js';
-import type { SafeRow } from '../src/server/worker.js';
+import { scanSafe } from '../src/server/scan.js';
+import { Worker, type SafeRow } from '../src/server/worker.js';
 
 const SAFE = '0x8f2a00000000000000000000000000000000c410' as Address;
 const GUARD = '0xcd693eb5e7d3a6303b3cabbbfe191b26081b5b84' as Address;
@@ -105,6 +108,14 @@ test('plan(enable) uses setup on a fresh or exited Safe and updates config on an
   assert.deepEqual(
     resume.steps.map((s) => s.data.slice(0, 10)),
     ['0x02045138', '0x97238b75', '0x9bc58fb3', '0xe19a9dd9'], // setCosigner, setPolicyHash, cancelDisable, setGuard
+  );
+
+  // If the user picks a different exit delay while the guard is configured but uninstalled,
+  // disable() + setup() resets the guard cleanly so the chosen exit delay takes effect.
+  const resumeNewDelay = plan('enable', stillExiting, GUARD, 14);
+  assert.deepEqual(
+    resumeNewDelay.steps.map((s) => s.data.slice(0, 10)),
+    ['0x2f2770db', '0x8bca14db', '0xe19a9dd9'], // disable, setup (14d), setGuard
   );
 
   const remove = plan('remove', exited, GUARD);
@@ -262,4 +273,186 @@ test('notify disables Discord mentions and reports delivery failures', async () 
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('slotAddr normalizes short, empty, and uppercase storage words', () => {
+  assert.equal(slotAddr(undefined), zeroAddress);
+  assert.equal(slotAddr('0x' as Hex), zeroAddress);
+  assert.equal(slotAddr('0x0' as Hex), zeroAddress);
+  assert.equal(signatureState(GUARD, slotAddr('0x0' as Hex)).kind, 'none');
+  assert.equal(slotAddr('0x1234' as Hex), '0x0000000000000000000000000000000000001234');
+  assert.equal(
+    slotAddr('0x000000000000000000000000F48F2B2D2A534E402487B3EE7C18C33AEC0FE5E4' as Hex),
+    '0xf48f2b2d2a534e402487b3ee7c18c33aec0fe5e4',
+  );
+  assert.equal(
+    signatureState(GUARD, slotAddr('0x000000000000000000000000F48F2B2D2A534E402487B3EE7C18C33AEC0FE5E4' as Hex)).kind,
+    'open',
+  );
+});
+
+test('scanSafe marks cosigner active only when the guard is actually enforcing on-chain', async () => {
+  const mockClient = (enforcing: boolean) =>
+    ({
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'getOwners') return [STRANGER];
+        if (functionName === 'getThreshold') return 1n;
+        if (functionName === 'nonce') return 3n;
+        if (functionName === 'VERSION') return '1.4.1';
+        if (functionName === 'getModulesPaginated') return [[], '0x0000000000000000000000000000000000000001'];
+        if (functionName === 'enforcing') return enforcing;
+        if (functionName === 'balanceOf') return 0n;
+        if (functionName === 'latestRoundData') return [0n, 3000_00000000n, 0n, 0n, 0n];
+        throw new Error(`unexpected ${functionName}`);
+      },
+      getStorageAt: async ({ slot }: { slot: string }) =>
+        slot === '0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8' ? pad(GUARD) : '0x0',
+      getBalance: async () => 0n,
+    }) as any;
+
+  const inert = await scanSafe(mockClient(false), 1, SAFE, GUARD, async () => []);
+  assert.equal(inert!.setup.guard, GUARD);
+  assert.equal(inert!.setup.cosigner, false);
+
+  const active = await scanSafe(mockClient(true), 1, SAFE, GUARD, async () => []);
+  assert.equal(active!.setup.guard, GUARD);
+  assert.equal(active!.setup.cosigner, true);
+});
+
+test('Worker skips relaying expired approvals and invalidates queued approvals on generation bump', async () => {
+  const policy = defaultPolicy(1, SAFE);
+  const txJson = {
+    to: STRANGER,
+    value: '0',
+    data: '0x' as Hex,
+    operation: 0 as const,
+    safeTxGas: '0',
+    baseGas: '0',
+    gasPrice: '0',
+    gasToken: zeroAddress,
+    refundReceiver: zeroAddress,
+    nonce: '0',
+  };
+  const hash = safeTxHash(1, SAFE, {
+    to: STRANGER,
+    value: 0n,
+    data: '0x',
+    operation: 0,
+    safeTxGas: 0n,
+    baseGas: 0n,
+    gasPrice: 0n,
+    gasToken: zeroAddress,
+    refundReceiver: zeroAddress,
+    nonce: 0n,
+  });
+
+  const txRow: any = {
+    id: 1,
+    safe_tx_hash: hash,
+    nonce: 0,
+    tx: txJson,
+    confirmations: 0,
+    decision: 'sign',
+    result: { approval: { validUntil: Math.floor(Date.now() / 1000) - 60, signature: `0x${'11'.repeat(65)}` } },
+    first_seen: null,
+    policy_hash: `0x${'aa'.repeat(32)}`,
+    evaluated_at: new Date(),
+    eval_error: null,
+    approval_tx: null,
+    approval_error: null,
+    notified: null,
+    created_at: new Date(),
+  };
+
+  let relayed = 0;
+  let invalidated = 0;
+  let evaluated = 0;
+  const queries: string[] = [];
+  const fakeDb = {
+    query: async (sql: string) => {
+      queries.push(sql);
+      if (sql.includes("result - 'approval'")) {
+        invalidated++;
+        txRow.evaluated_at = null;
+        txRow.approval_tx = null;
+        txRow.approval_error = null;
+        delete txRow.result.approval;
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("from transactions where safe_id = $1 and status = 'queued' order by nonce")) {
+        return { rows: [txRow], rowCount: 1 };
+      }
+      if (sql.includes("and decision = 'sign' and approval_tx is null")) {
+        return { rows: txRow.decision === 'sign' && !txRow.approval_tx ? [txRow] : [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  } as any;
+  const fakeSts = {
+    pending: async () => [{ safeTxHash: hash, tx: txJson, confirmations: [], submissionDate: new Date().toISOString() }],
+    executedSince: async () => [],
+    recentExecuted: async () => [],
+    priorPayment: async () => null,
+  } as any;
+  const fakeRunner = {
+    kind: 'local',
+    run: async () => {
+      evaluated++;
+      const freshUntil = Math.floor(Date.now() / 1000) + 3600;
+      txRow.result = { safeTxHash: hash, verdict: { decision: 'sign', reasons: [], holdUntil: null, outflowUsd: 0 }, approval: { validUntil: freshUntil, signature: `0x${'22'.repeat(65)}` } };
+      txRow.evaluated_at = new Date();
+      return txRow.result;
+    },
+  } as any;
+  let onchainGen = 1;
+  const fakeChain = {
+    relayerAddress: COSIGNER,
+    safeState: async () => ({
+      nonce: 0,
+      owners: [STRANGER, COSIGNER],
+      threshold: 2,
+      version: '1.4.1',
+      modules: [],
+      fallbackHandler: zeroAddress,
+      guard: { installed: GUARD, cosigner: COSIGNER, policyHash: `0x${'aa'.repeat(32)}` as Hex, exitDelay: 86400, disableAt: 0, generation: onchainGen },
+    }),
+    windowStartNonce: async () => 0,
+    relayApproval: async () => {
+      relayed++;
+      return `0x${'ab'.repeat(32)}` as Hex;
+    },
+  } as any;
+
+  const safeRow: SafeRow = {
+    id: 1,
+    chain_id: 1,
+    address: SAFE,
+    label: 'Treasury',
+    policy,
+    policy_hash: `0x${'aa'.repeat(32)}` as Hex,
+    pending_policy: null,
+    pending_policy_hash: null,
+    cosigner: COSIGNER,
+    guard: GUARD,
+    template_sha: '0'.repeat(64),
+    owners: [STRANGER, COSIGNER],
+    guard_state: { installed: GUARD, cosigner: COSIGNER, policyHash: `0x${'aa'.repeat(32)}` as Hex, exitDelay: 86400, disableAt: 0, generation: 1 },
+    nonce: 0,
+    webhook_url: null,
+    created_by: STRANGER,
+    info: null,
+  };
+
+  const worker = new Worker(fakeDb, fakeSts, fakeRunner, fakeChain, { rpc: {}, recheckSeconds: 900, publicOrigin: 'https://cosigner.litprotocol.com' });
+  // Poll 1: approval is expired and confirmations (0) < threshold - 1 (1), so neither re-evaluated nor relayed.
+  await worker.pollSafe(safeRow);
+  assert.equal(evaluated, 0);
+  assert.equal(relayed, 0);
+
+  // Poll 2: generation bumped on-chain -> cached approval is invalidated, re-evaluated, and fresh signature relayed.
+  onchainGen = 2;
+  await worker.pollSafe(safeRow);
+  assert.equal(invalidated, 1);
+  assert.equal(evaluated, 1);
+  assert.equal(relayed, 1);
 });

@@ -70,7 +70,7 @@
     <a class="btn" href="/pricing?plan=custom#access">Talk to us</a>
   </div>
 </section>
-<p class="note">Enforcement is in early access. The guard contract has not been audited yet, and paid plans open once the audit is done. Request access and we will set you up in watch mode now and tell you when enforcement is ready for real funds.</p>
+<p class="note">Watching and enforcement are live in the <a href="/app">dashboard</a>. Request onboarding below for Team, Treasury or Custom plans.</p>
 
 <section id="access">
   <h3>Request access</h3>
@@ -99,8 +99,8 @@
     <details><summary>Could Lit, or someone who breaks into Lit, change our rules?</summary><p>No. A hash of your rules is stored in the guard contract, and only your Safe can change it. The co-signer’s key is derived from its code and your Safe’s address inside a Lit enclave, so different code gets a different key that your Safe does not recognise.</p></details>
     <details><summary>Does this change how we sign?</summary><p>No. Owners propose and sign in Safe{Wallet} as they do today. A transaction that passes is approved after the co-signer checks it, and the approval is posted on-chain for you.</p></details>
     <details><summary>Can our Safe still sign messages (EIP-1271)?</summary><p>Not while enforcement is on. A message your owners sign off-chain, such as a token permit, a CoW Swap order or a Snapshot vote, never reaches the guard, so the co-signer cannot check it and the Safe refuses to vouch for it. On-chain transactions are unaffected, and signing comes back when you leave. We do not support checked signatures yet.</p><p><button type="button" class="btn" data-request="eip1271_signatures">I want EIP-1271 signatures</button> <span class="small muted" role="status"></span></p></details>
-    <details><summary>Which Safes are supported?</summary><p>Safe version 1.3.0 and later on Ethereum, Base and Arbitrum. Before Safe 1.5, modules can move funds without passing any guard, so the report and dashboard point out any modules you have enabled.</p></details>
-    <details><summary>Is it audited?</summary><p>Not yet. The contract is small and its source is public, and an audit comes before any paid plan opens. Until then, use watch mode, or try enforcement on a Safe that holds very little.</p></details>
+    <details><summary>Which Safes are supported?</summary><p>Safe version 1.3.0 and later on Ethereum, Base and Arbitrum. Enabled modules can move funds without passing Cosigner’s transaction guard, so the report and dashboard point out any modules you have enabled.</p></details>
+    <details><summary>Is it audited?</summary><p>We have completed internal security audits of the guard contract, signature gate and co-signer integration, though there is no external third-party audit report yet. The contracts are small, immutable and hold no funds, and their full source is public on <a href="https://github.com/LIT-Protocol/Cosigner" rel="noopener">GitHub</a> so your team can review and verify the deployed bytecode directly.</p></details>
     <details><summary>Why a flat price and not a percentage?</summary><p>The work is the same whether your Safe holds one million dollars or one hundred million. A flat price also means we never have a reason to care how much you hold.</p></details>
   </div>
 </section>

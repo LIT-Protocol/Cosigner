@@ -50,6 +50,7 @@ interface TxRow {
   evaluated_at: Date | null;
   eval_error: string | null;
   approval_tx: string | null;
+  approval_error: string | null;
   notified: string | null;
   created_at: Date;
 }
@@ -134,6 +135,21 @@ export class Worker {
       ],
     );
     const enforcing = isEnforcing(state.guard, guard, safe.cosigner);
+    // If the guard's generation changed on-chain, any cached approval signatures from the prior
+    // epoch are void and must be re-evaluated.
+    if (
+      state.guard?.generation !== undefined &&
+      safe.guard_state?.generation !== undefined &&
+      state.guard.generation !== safe.guard_state.generation
+    ) {
+      await this.db.query(
+        `update transactions
+         set evaluated_at = null, approval_tx = null, approval_error = null,
+             result = case when result is not null then result - 'approval' else null end
+         where safe_id = $1 and status = 'queued' and decision = 'sign'`,
+        [safe.id],
+      );
+    }
     // The step that matters most happens on-chain, where no browser sees it.
     if (safe.created_by && safe.nonce !== null && enforcing !== isEnforcing(safe.guard_state, guard, safe.cosigner)) {
       track(new URL(this.cfg.publicOrigin), `wallet:${safe.created_by}`, enforcing ? 'enforcement_enabled' : 'enforcement_ended', {
@@ -214,7 +230,7 @@ export class Worker {
       );
       for (const t of rows) {
         const approval = t.result?.approval;
-        if (!approval) continue;
+        if (!approval || approval.validUntil <= Math.floor(Date.now() / 1000)) continue;
         try {
           const tx = await this.chainView.relayApproval(safe.chain_id, guard, safe.address, t.safe_tx_hash, approval.validUntil, approval.signature);
           await this.db.query('update transactions set approval_tx = $2, approval_error = null where id = $1', [t.id, tx]);
@@ -255,6 +271,11 @@ export class Worker {
     if (t.decision === 'sign') {
       // Judged while only watching, so no approval was issued: ask again now that one is needed.
       if (enforcing && !t.result?.approval?.signature) return true;
+      // Recover automatically if a cached signature failed on-chain because the guard epoch moved
+      // or the approval expired before it could be relayed.
+      if (enforcing && !t.approval_tx && t.approval_error && /BadSignature|ApprovalExpired/i.test(t.approval_error)) {
+        return age > MINUTE;
+      }
       // An approval lapses. It is renewed, at the relayer's expense, only for a transaction that
       // could execute soon: one signature short at most, since the last owner signs as they execute.
       const until = t.result?.approval?.validUntil;

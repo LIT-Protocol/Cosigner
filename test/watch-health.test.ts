@@ -9,7 +9,7 @@ import { configuredSafes, safeRef, WatchHealth } from '../src/server/watch-healt
 const address = '0x000000000000000000000000000000000000dead';
 const ref = safeRef(8453, address);
 
-test('enforcement invitations match an exact chain and Safe and default to empty', () => {
+test('configuredSafes matches an exact chain and Safe and defaults to empty', () => {
   const safes = configuredSafes('  ' + ref.toUpperCase() + ', ');
   assert.ok(safes.has(ref));
   assert.ok(!safes.has(safeRef(1, address)));

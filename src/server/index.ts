@@ -16,7 +16,7 @@ import { notify, validWebhook } from './notify.js';
 import { isEnforcing, Onchain } from './onchain.js';
 import { plan, type PlanKind } from './plans.js';
 import { findSafe, HISTORY_LIMIT, scanSafe, type ScanReport } from './scan.js';
-import { configuredSafes, safeRef, WatchHealth } from './watch-health.js';
+import { configuredSafes, WatchHealth } from './watch-health.js';
 import { Worker, type SafeRow } from './worker.js';
 
 const env = process.env;
@@ -35,7 +35,6 @@ const sts = new SafeService(env.SAFE_API_KEY);
 const runner = runnerFromEnv();
 const chainView = new Onchain(need('ALCHEMY_API_KEY'), env.RELAYER_PRIVATE_KEY as Hex | undefined);
 const pollSeconds = posInt(env.POLL_SECONDS, 300, 5);
-const enforcementSafes = configuredSafes(env.ENFORCEMENT_TEST_SAFES);
 const monitorSafes = configuredSafes(env.WATCH_MONITOR_SAFE);
 if (monitorSafes.size > 1) throw new Error('WATCH_MONITOR_SAFE takes one Safe');
 const watchHealth = new WatchHealth([...monitorSafes][0] ?? '', pollSeconds);
@@ -122,7 +121,6 @@ function present(safe: SafeRow & { polled_at?: Date; poll_error?: string; queued
     nonce: safe.nonce,
     guard,
     guardState: safe.guard_state,
-    enableAllowed: enforcementSafes.has(safeRef(safe.chain_id, safe.address)),
     pollStale: !safe.polled_at || Date.now() - safe.polled_at.getTime() > 3 * pollSeconds * 1000,
     enforcing: isEnforcing(safe.guard_state, guard, safe.cosigner),
     // Whether the owners can sign for the Safe off-chain, where no guard sees it.
@@ -279,10 +277,12 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
       throw new HttpError(400, (e as Error).message);
     }
     const hash = policyHash(policy);
-    // Once the guard names this co-signer, the policy in force is whatever hash is on-chain.
-    // A new one waits until the Safe registers it.
-    const bound = safe.guard_state?.cosigner === safe.cosigner;
-    if (bound && hash !== safe.guard_state!.policyHash.toLowerCase()) {
+    // Once enforcement is active on-chain, the policy in force is whatever hash is registered on
+    // the guard. A new one waits until the Safe registers it.
+    const live = guard ? await chainView.safeState(safe.chain_id, safe.address, guard).catch(() => null) : null;
+    const guardState = live ? live.guard : safe.guard_state;
+    const enforcing = isEnforcing(guardState, guard, safe.cosigner);
+    if (enforcing && hash !== guardState!.policyHash.toLowerCase()) {
       await db.query('update safes set pending_policy = $2, pending_policy_hash = $3 where id = $1', [safe.id, policy, hash]);
     } else {
       await db.query('update safes set policy = $2, policy_hash = $3, pending_policy = null, pending_policy_hash = null where id = $1', [safe.id, policy, hash]);
@@ -327,12 +327,13 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     if (!guard) throw new HttpError(400, `the guard is not deployed on ${chain(safe.chain_id).name} yet`);
     const kind = m[3] as PlanKind;
     if (!['enable', 'policy', 'exit', 'cancel-exit', 'remove'].includes(kind)) throw new HttpError(404, 'not found');
-    if (kind === 'enable' && !enforcementSafes.has(safeRef(safe.chain_id, safe.address))) {
-      throw new HttpError(403, 'Enforcement is available only for designated test Safes.');
-    }
     const days = Math.min(30, Math.max(1, Math.round(Number(url.searchParams.get('exitDays') ?? 7) || 7)));
+    const live = await chainView.safeState(safe.chain_id, safe.address, guard).catch(() => null);
+    const freshSafe: SafeRow = live
+      ? { ...safe, guard_state: live.guard, info: { ...(safe.info ?? {}), fallbackHandler: live.fallbackHandler } }
+      : safe;
     try {
-      return plan(kind, safe, guard, days);
+      return plan(kind, freshSafe, guard, days);
     } catch (e) {
       throw new HttpError(400, (e as Error).message);
     }

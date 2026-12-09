@@ -30,10 +30,13 @@ export const usd = (n: number) => {
 export const SAFE_PREFIX: Record<number, string> = { 1: 'eth', 8453: 'base', 42161: 'arb1' };
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(' ');
 
+const ZERO = '0x0000000000000000000000000000000000000000';
+
 export type Mode = 'enforcing' | 'exiting' | 'exited' | 'watching';
 export function modeOf(s: any): Mode {
   if (s.enforcing) return s.guardState?.disableAt ? 'exiting' : 'enforcing';
-  if (s.guardState?.disableAt && s.guardState.cosigner === s.cosigner) return 'exited';
+  const g = s.guardState;
+  if (g?.disableAt && g.cosigner && g.cosigner.toLowerCase() !== ZERO && Date.now() / 1000 >= g.disableAt) return 'exited';
   return 'watching';
 }
 

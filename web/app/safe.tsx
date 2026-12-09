@@ -103,7 +103,7 @@ function Rail({ s, me }: { s: any; me: Me }) {
           <Fact label="Modules">{s.modules.length ? <span class="text-warn">{s.modules.length} enabled</span> : 'None'}</Fact>
           <Fact label="Next transaction">{s.nonce === null ? '—' : `#${s.nonce}`}</Fact>
         </dl>
-        {s.modules.length > 0 && <p class="pb-2 text-xs text-muted">Before Safe 1.5, modules can move funds without passing any guard.</p>}
+        {s.modules.length > 0 && <p class="pb-2 text-xs text-muted">Enabled modules can move funds without passing Cosigner’s transaction guard.</p>}
       </Card>
       <Card class="px-5 py-3">
         <h3 class="pt-1 pb-1 text-xs font-semibold tracking-wider text-faint uppercase">Co-signer</h3>
@@ -264,7 +264,7 @@ function RuleRow({ on, toggle, title, help, children }: { on: boolean; toggle: (
 }
 
 function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
-  const base: Policy = s.pendingPolicy ?? s.policy;
+  const base: Policy = s.enforcing ? (s.pendingPolicy ?? s.policy) : s.policy;
   const [p, setP] = useState<Policy>(() => structuredClone(base));
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -547,6 +547,12 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
   const [guide, setGuide] = useState<string | null>(null);
   const [discardError, setDiscardError] = useState('');
   const installed = g && s.guard && g.installed.toLowerCase() === s.guard.toLowerCase();
+  const otherCosigner =
+    installed &&
+    g.cosigner &&
+    g.cosigner.toLowerCase() !== '0x0000000000000000000000000000000000000000' &&
+    g.cosigner.toLowerCase() !== s.cosigner.toLowerCase() &&
+    (g.disableAt === 0 || Date.now() / 1000 < g.disableAt);
   const GUIDES: Record<string, { title: string; done: string }> = {
     exit: { title: 'Start leaving', done: 'Once it executes, the exit timer starts and this page shows the date the guard steps aside.' },
     'cancel-exit': { title: 'Cancel the exit', done: 'Once it executes, the exit is cancelled and enforcement carries on.' },
@@ -626,15 +632,35 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
       </>
     );
   }
-  if (!s.enableAllowed) {
-    return <Card><Empty icon="shield" title="Enforcement is in private testing">Watch is active for this Safe. <a class="text-accent underline" href="/pricing#access">Request enforcement access</a></Empty></Card>;
+  if (otherCosigner) {
+    return (
+      <>
+        <Card>
+          <div class="flex flex-col gap-4 p-5">
+            <div class="flex items-start gap-3">
+              <span class="grid size-9 shrink-0 place-items-center rounded-full bg-warn/14 text-warn"><Icon name={g.disableAt ? 'clock' : 'alert'} class="size-5" /></span>
+              <div>
+                <h2 class="text-[15px] font-semibold tracking-tight">{g.disableAt ? 'This Safe is exiting another co-signer' : 'Enforcing with a different co-signer key'}</h2>
+                <p class="text-muted">
+                  {g.disableAt
+                    ? `The guard is configured for ${short(g.cosigner)} and stops enforcing on ${new Date(g.disableAt * 1000).toLocaleString()}. Once that passes you can remove or reconfigure it.`
+                    : `The guard is already installed on this Safe and requires approvals from ${short(g.cosigner)} instead of this Safe’s current key (${short(s.cosigner)}). Start an exit to leave without that key.`}
+                </p>
+              </div>
+            </div>
+            {!g.disableAt && <div class="flex flex-wrap items-center gap-3">{open('exit', 'Start leaving', 'primary')}</div>}
+            <p class="text-[13px] text-muted">Starting an exit never needs the co-signer. We walk you through signing it in Safe.</p>
+          </div>
+        </Card>
+        {active}
+      </>
+    );
   }
   return (
     <>
-      <Callout>The guard contract has not been audited. Do not turn enforcement on for a Safe that holds real funds yet.</Callout>
       {s.signatures === 'open' && <Callout>While enforcement is on, this Safe cannot sign messages off-chain: CoW Swap orders, gasless permits, Snapshot votes and signing in to apps as the Safe. On-chain transactions are unaffected.</Callout>}
       {s.signatures === 'unknown' && <Callout>This Safe uses a fallback handler we do not recognise, so we cannot stop it signing messages off-chain. A signed token permit would not pass the guard.</Callout>}
-      {s.modules?.length > 0 && <Callout>This Safe has {s.modules.length} module{s.modules.length > 1 ? 's' : ''} enabled. On Safe versions before 1.5, modules can move funds without passing any guard. Review them first.</Callout>}
+      {s.modules?.length > 0 && <Callout>This Safe has {s.modules.length} module{s.modules.length > 1 ? 's' : ''} enabled. Enabled modules can move funds without passing Cosigner’s transaction guard. Review them first.</Callout>}
       <SafeGuide
         s={s}
         kind="enable"

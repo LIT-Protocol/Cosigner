@@ -13,6 +13,7 @@ export const guardAbi = parseAbi([
   'struct Config { address cosigner; uint32 exitDelay; uint64 disableAt; bytes32 policyHash; }',
   'function config(address safe) view returns (Config)',
   'function generation(address safe) view returns (uint64)',
+  'function enforcing(address safe) view returns (bool)',
   'function approvedUntil(address safe, bytes32 safeTxHash) view returns (uint64)',
   'function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes signature)',
   'function setup(address cosigner, bytes32 policyHash, uint32 exitDelay)',
@@ -32,7 +33,7 @@ export const safeAbi = parseAbi([
   'function getModulesPaginated(address start, uint256 pageSize) view returns (address[] modules, address next)',
 ]);
 
-const slotAddr = (word: Hex | undefined): Address =>
+export const slotAddr = (word: Hex | undefined): Address =>
   `0x${(word ?? '').replace(/^0x/i, '').toLowerCase().padStart(64, '0').slice(-40)}` as Address;
 
 export interface GuardState {
@@ -42,6 +43,7 @@ export interface GuardState {
   policyHash: Hex;
   exitDelay: number;
   disableAt: number;
+  generation?: number;
 }
 
 export interface SafeState {
@@ -82,12 +84,13 @@ export class Onchain {
 
   async safeState(chainId: number, safe: Address, guard: Address | null): Promise<SafeState> {
     const c = this.client(chainId);
-    const [nonce, owners, threshold, slot, cfg, version, modules, handler] = await Promise.all([
+    const [nonce, owners, threshold, slot, cfg, gen, version, modules, handler] = await Promise.all([
       c.readContract({ address: safe, abi: safeAbi, functionName: 'nonce' }),
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners' }),
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold' }),
       c.getStorageAt({ address: safe, slot: GUARD_SLOT as Hex }),
       guard ? c.readContract({ address: guard, abi: guardAbi, functionName: 'config', args: [safe] }) : null,
+      guard ? c.readContract({ address: guard, abi: guardAbi, functionName: 'generation', args: [safe] }).catch(() => null) : null,
       c.readContract({ address: safe, abi: safeAbi, functionName: 'VERSION' }).catch(() => null),
       c
         .readContract({ address: safe, abi: safeAbi, functionName: 'getModulesPaginated', args: ['0x0000000000000000000000000000000000000001', 50n] })
@@ -101,7 +104,7 @@ export class Onchain {
       threshold: Number(threshold),
       version,
       modules,
-      fallbackHandler: `0x${(handler ?? '0x').slice(-40).padStart(40, '0')}` as Address,
+      fallbackHandler: slotAddr(handler),
       guard: cfg
         ? {
             installed: slotAddr(slot),
@@ -109,6 +112,7 @@ export class Onchain {
             policyHash: cfg.policyHash,
             exitDelay: cfg.exitDelay,
             disableAt: Number(cfg.disableAt),
+            ...(gen !== null ? { generation: Number(gen) } : {}),
           }
         : null,
     };

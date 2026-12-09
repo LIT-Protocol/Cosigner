@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {Safe} from "safe-smart-account/contracts/Safe.sol";
+import {SafeL2} from "safe-smart-account/contracts/SafeL2.sol";
 import {SafeProxyFactory} from "safe-smart-account/contracts/proxies/SafeProxyFactory.sol";
 import {Enum} from "safe-smart-account/contracts/common/Enum.sol";
 import {CosignerGuard} from "../src/CosignerGuard.sol";
@@ -626,5 +627,80 @@ contract CosignerGuardTest is Test {
         (bool ok,, int256[] memory deltas) = SimHelper(helper).run(address(safe), execData, tokens);
         assertTrue(ok);
         assertEq(deltas[1], -400);
+    }
+
+    function test_safeL2EnforcesApprovalsAndExemptExit() public {
+        Safe l2Safe;
+        {
+            SafeL2 singletonL2 = new SafeL2();
+            SafeProxyFactory factory = new SafeProxyFactory();
+            bytes memory init = abi.encodeCall(
+                Safe.setup, (owners, 2, address(0), "", address(0), address(0), 0, payable(address(0)))
+            );
+            l2Safe = Safe(payable(address(factory.createProxyWithNonce(address(singletonL2), init, 2))));
+            vm.deal(address(l2Safe), 10 ether);
+        }
+
+        // Configure and install guard on SafeL2 (as used on Base and Arbitrum).
+        {
+            bytes memory setupData = abi.encodeCall(CosignerGuard.setup, (cosigner, POLICY, 3 days));
+            bytes32 hSetup = l2Safe.getTransactionHash(
+                address(guard), 0, setupData, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), l2Safe.nonce()
+            );
+            assertTrue(
+                l2Safe.execTransaction(
+                    address(guard), 0, setupData, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), _ownerSigs(hSetup)
+                )
+            );
+        }
+        {
+            bytes memory setGuardData = abi.encodeWithSignature("setGuard(address)", address(guard));
+            bytes32 hGuard = l2Safe.getTransactionHash(
+                address(l2Safe), 0, setGuardData, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), l2Safe.nonce()
+            );
+            assertTrue(
+                l2Safe.execTransaction(
+                    address(l2Safe), 0, setGuardData, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), _ownerSigs(hGuard)
+                )
+            );
+        }
+
+        // Unapproved transfer reverts with NotApproved, then succeeds once approved.
+        {
+            bytes32 hPay = l2Safe.getTransactionHash(
+                recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), l2Safe.nonce()
+            );
+            bytes memory paySigs = _ownerSigs(hPay);
+            vm.expectRevert(abi.encodeWithSelector(CosignerGuard.NotApproved.selector, hPay));
+            l2Safe.execTransaction(
+                recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), paySigs
+            );
+
+            {
+                uint64 until = uint64(block.timestamp + 1 hours);
+                bytes32 digest = guard.approvalDigest(address(l2Safe), hPay, until, guard.generation(address(l2Safe)));
+                (uint8 v, bytes32 r, bytes32 s) = vm.sign(cosignerKey, digest);
+                guard.approve(address(l2Safe), hPay, until, abi.encodePacked(r, s, v));
+            }
+            assertTrue(
+                l2Safe.execTransaction(
+                    recipient, 1 ether, "", Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), paySigs
+                )
+            );
+        }
+
+        // Exempt scheduleDisable succeeds without co-signer approval.
+        {
+            bytes memory sched = abi.encodeCall(CosignerGuard.scheduleDisable, ());
+            bytes32 hSched = l2Safe.getTransactionHash(
+                address(guard), 0, sched, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), l2Safe.nonce()
+            );
+            assertTrue(
+                l2Safe.execTransaction(
+                    address(guard), 0, sched, Enum.Operation.Call, 0, 0, 0, address(0), payable(address(0)), _ownerSigs(hSched)
+                )
+            );
+            assertEq(guard.config(address(l2Safe)).disableAt, block.timestamp + 3 days);
+        }
     }
 }
