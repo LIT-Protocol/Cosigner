@@ -414,16 +414,16 @@ function Shot({ file, alt }: { file: string; alt: string }) {
 interface GuideStep {
   title: string;
   body: ComponentChildren;
-  /** Next stays disabled until this is true. */
-  ready?: boolean;
+  /** Shows a tick in place of the step's number. */
+  complete?: boolean;
 }
 
 /**
  * Walks an owner through signing one of our transactions in Safe: download the file, open
- * Transaction Builder, drop the file in, create and send the batch, sign.
+ * Transaction Builder, drop the file in, create and send the batch, sign. Every step is on the
+ * page at once, so the owner can see where the file goes before downloading it.
  */
 function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }: { s: any; kind: string; query?: string; title: string; before?: GuideStep; done: string; reload: () => Promise<void>; onClose?: () => void }) {
-  const [at, setAt] = useState(0);
   const [plan, setPlan] = useState<any>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -447,22 +447,24 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
   const p = 'text-[13.5px] text-muted';
 
   const steps: GuideStep[] = [
-    ...(before ? [before] : []),
     {
       title: 'Download the transaction file',
-      ready: !!plan,
+      complete: !!plan,
       body: (
         <>
-          <p class={p}>The file describes exactly what your Safe will be asked to do. It holds no keys and does nothing until your owners sign it in Safe.</p>
+          <p class={p}>The file describes exactly what your Safe will be asked to do. It holds no keys and does nothing by itself: in the next steps you load it into Safe, where your owners sign it.</p>
           <div class="flex flex-wrap items-center gap-3">
             <Button variant={plan ? 'secondary' : 'primary'} icon="download" busy={busy} onClick={fetchPlan}>{plan ? 'Download again' : 'Download the file'}</Button>
             {plan && <span class="inline-flex items-center gap-1.5 text-[13px] text-good"><Icon name="check" />Saved as <span class="font-mono">{name}</span></span>}
           </div>
           <ErrorText>{error}</ErrorText>
           {plan && (
-            <ol class="flex flex-col gap-1.5 rounded-lg bg-raised px-4 py-3 text-[13px]">
-              {plan.steps.map((x: any, i: number) => <li class="flex gap-2"><span class="font-mono text-faint">{i + 1}</span><span>{x.what}</span></li>)}
-            </ol>
+            <div class="flex flex-col gap-2 rounded-lg bg-raised px-4 py-3 text-[13px]">
+              <div class="text-muted">What the file tells your Safe to do, once your owners sign it. You do not do these by hand.</div>
+              <ol class="flex flex-col gap-1.5">
+                {plan.steps.map((x: any, i: number) => <li class="flex gap-2"><span class="font-mono text-faint">{i + 1}</span><span>{x.what}</span></li>)}
+              </ol>
+            </div>
           )}
         </>
       ),
@@ -483,7 +485,7 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
       body: (
         <>
           <p class={p}>
-            Safe lists {count === 1 ? 'the one transaction' : `the ${count} transactions`} from the file{plan ? ', in the order shown in step ' + (before ? 2 : 1) : ''}. Calls go to the guard contract ({s.guard ? short(getAddress(s.guard)) : 'the guard'}) or to your own Safe ({short(getAddress(s.address))}), and nowhere else. If you see any other address, stop.
+            Safe lists {count === 1 ? 'the one transaction' : `the ${count} transactions`} from the file{plan ? ', in the order listed in step 1' : ''}. Calls go to the guard contract ({s.guard ? short(getAddress(s.guard)) : 'the guard'}) or to your own Safe ({short(getAddress(s.address))}), and nowhere else. If you see any other address, stop.
           </p>
           <Shot file="builder-2-create" alt="Transaction Builder showing the uploaded batch, with the Create Batch button outlined" />
         </>
@@ -512,29 +514,34 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
       ),
     },
   ];
-  const step = steps[at]!;
-  const last = at === steps.length - 1;
-
   return (
     <Card>
-      <div class="flex flex-col gap-3 border-b border-line px-5 py-4">
-        <div class="flex items-baseline justify-between gap-4">
+      <div class="flex items-center justify-between gap-4 border-b border-line px-5 py-4">
+        <div>
           <h2 class="text-[15px] font-semibold tracking-tight">{title}</h2>
-          <span class="text-xs whitespace-nowrap text-muted tabular-nums">Step {at + 1} of {steps.length}</span>
+          <p class="text-[13px] text-muted">{steps.length} steps. You download one file here and do the rest in Safe.</p>
         </div>
-        <div class="flex gap-1.5" aria-hidden="true">
-          {steps.map((_, i) => <span class={cx('h-1 flex-1 rounded-full transition-colors', i <= at ? 'bg-accent' : 'bg-line-strong')} />)}
+        {onClose && <Button variant="ghost" size="sm" onClick={onClose}>Close</Button>}
+      </div>
+      {before && (
+        <div class="flex flex-col items-start gap-3.5 border-b border-line px-5 py-5">
+          <h3 class="text-base font-semibold tracking-tight">{before.title}</h3>
+          {before.body}
         </div>
-      </div>
-      <div class="flex flex-col items-start gap-3.5 px-5 py-5">
-        <h3 class="text-lg font-semibold tracking-tight">{step.title}</h3>
-        {step.body}
-      </div>
-      <div class="flex items-center gap-3 border-t border-line px-5 py-3.5">
-        {at > 0 ? <Button variant="ghost" onClick={() => setAt(at - 1)}>Back</Button> : onClose ? <Button variant="ghost" onClick={onClose}>Cancel</Button> : null}
-        <span class="grow" />
-        {last ? (onClose && <Button onClick={onClose}>Close</Button>) : <Button variant="primary" disabled={step.ready === false} onClick={() => setAt(at + 1)}>Next</Button>}
-      </div>
+      )}
+      <ol class="divide-y divide-line">
+        {steps.map((x, i) => (
+          <li class="flex gap-4 px-5 py-5">
+            <span class={cx('grid size-7 shrink-0 place-items-center rounded-full text-[13px] font-semibold tabular-nums', x.complete ? 'bg-good/12 text-good' : 'bg-accent/12 text-accent')}>
+              {x.complete ? <Icon name="check" /> : i + 1}
+            </span>
+            <div class="flex min-w-0 grow flex-col items-start gap-3.5">
+              <h3 class="pt-0.5 text-base font-semibold tracking-tight">{x.title}</h3>
+              {x.body}
+            </div>
+          </li>
+        ))}
+      </ol>
     </Card>
   );
 }
