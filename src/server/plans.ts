@@ -40,7 +40,21 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
               },
             ]
           : [];
-      if (alreadyEnforcing) {
+      if (alreadyEnforcing && gs.installed.toLowerCase() !== guard.toLowerCase() && gs.exitDelay !== exitDelayDays * 86400) {
+        // The guard is configured from an earlier run but not currently installed, so reset it
+        // cleanly to apply the newly chosen exit delay.
+        steps.push({ to: guard, data: g('disable'), what: 'Clear this Safe’s earlier configuration on the guard.' });
+        steps.push({
+          to: guard,
+          data: g('setup', [safe.cosigner, safe.policy_hash, exitDelayDays * 86400]),
+          what: `Register this Safe's co-signer and policy with the guard, with a ${exitDelayDays}-day exit delay.`,
+        });
+        steps.push({
+          to: safe.address,
+          data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [guard] }),
+          what: 'Install the guard. From here every transaction needs the co-signer.',
+        });
+      } else if (alreadyEnforcing) {
         // The guard is still enforcing for this Safe (e.g. configured earlier or exiting), so update it.
         const before = steps.length;
         if (gs.cosigner.toLowerCase() !== safe.cosigner.toLowerCase()) {

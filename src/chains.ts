@@ -13,7 +13,7 @@ export interface Chain extends Network {
   usdt: Address;
   weth: Address;
   explorer: string;
-  /** CosignerGuard on this chain, where deployed. Not yet audited. */
+  /** CosignerGuard on this chain, where deployed. */
   guard: Address | null;
 }
 

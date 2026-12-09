@@ -4,9 +4,9 @@ An extra required signer for a Safe treasury that can only refuse or delay. The 
 held in a Lit enclave. It approves a transaction only when the transaction passes the team's own
 rules, and the owners can always remove it after a delay.
 
-Status: early. Watching and enforcement both work end to end with the action running in the Lit
-enclave, and a test Safe on Base is enforcing. The guard contract has **not been audited**, so do
-not put a Safe that holds real funds behind it yet.
+Watching and enforcement are live on Ethereum, Base and Arbitrum with the action running in the
+Lit enclave. The guard contract, signature gate and co-signer integration have undergone internal
+security audits; there is no external third-party audit report yet.
 
 ## How it works
 
@@ -104,7 +104,7 @@ and never sends a Safe or wallet address in an event. A signed-in owner is ident
 
 ## Deployments
 
-`CosignerGuard` (unaudited) is at `0x77327B3D2d5e8Dc059f103C2f87bBA277AF563c6` on Ethereum, Base
+`CosignerGuard` is at `0x77327B3D2d5e8Dc059f103C2f87bBA277AF563c6` on Ethereum, Base
 and Arbitrum, deployed with `npm run deploy-guard`.
 
 ## Changing the action
@@ -158,13 +158,10 @@ The `Dockerfile` builds the dashboard and starts the service. It needs a Postgre
 variables in `.env.example`. Migrations run at start. `GET /health` answers when it is up; set it as the
 service's health check path in Railway's settings.
 
-Watch polls every five minutes by default. Owners can also use **Check now**. Set
-`ENFORCEMENT_TEST_SAFES` to a comma-separated list of `chainId:0xAddress` entries to offer
-enable plans for specific test Safes. An empty list opens Watch only. Existing owners can
-still manage policy, exit, and remove their guard. Designate the Safe before running a live
-enforcement rehearsal.
+Watch polls every five minutes by default. Owners can also use **Check now**. Enforcement is open
+for any Safe on a chain with a configured guard.
 
-Set `WATCH_MONITOR_SAFE` to one enrolled test Safe in the same format. After a successful
+Set `WATCH_MONITOR_SAFE` to one enrolled test Safe (`chainId:0xAddress`). After a successful
 queue poll, the worker evaluates a zero-value simulated transaction in Lit at most once every
 15 minutes. It uses the current release, two RPC providers and a guardless policy evaluation.
 The check works with an empty queue. `GET /health/watch` returns 503 until the first expected
@@ -182,8 +179,9 @@ valid" to every signature check while the guard is enforcing and hands everythin
 own handler. It covers Safes using the stock 1.3.0 or 1.4.1 handler; the dashboard says so when a
 Safe uses another.
 
-Works with Safe 1.3.0 and later. On versions before 1.5, modules already enabled on a Safe are not
-subject to any guard, so check a Safe's modules before relying on this.
+Works with Safe 1.3.0 and later. Modules already enabled on a Safe bypass transaction guards
+(including on Safe 1.5, which uses a separate module guard slot), so check a Safe's modules before
+relying on this.
 
 ## License
 
