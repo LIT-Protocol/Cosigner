@@ -10,7 +10,9 @@ security audits; there is no external third-party audit report yet.
 
 ## How it works
 
-1. Owners propose and sign in Safe{Wallet} as usual.
+1. Owners propose and sign in Safe{Wallet}. For an enforced payment, choose **Execute later**
+   even when Safe says **fully signed**. That counts the owners. The guard checks a separate
+   approval, and gas estimation can fail until it arrives. Do not override the gas limit.
 2. The service (`src/server`) sees the proposal and runs the co-signer action for that Safe.
 3. The action (`src/action`) runs in the enclave. It recomputes the transaction hash, reads the
    chain from two RPC providers that must agree, simulates the transaction, and applies the policy
@@ -18,6 +20,15 @@ security audits; there is no external third-party audit report yet.
 4. If the transaction passes, the action signs an approval. Anyone can post it to the
    `CosignerGuard` contract (`contracts/`), which otherwise blocks execution. An approval lapses
    after a day (an hour for a swap), and the service renews it while the transaction waits.
+
+5. Open **Activity** in Lit Cosigner and click **Check now**. A held payment shows when the
+   delay ends. Wait for **Co-signed** and the required owner signatures, then use **Open in Safe**
+   to review the transaction and gas estimate again before executing.
+
+The first guard deployment (`0xcd69…5b84`) uses permanent approvals and has no `disable()`.
+Its enrolled Safes retain their original action and approval format. Once their exit delay
+passes, removal only clears the Safe's guard. Stop watching and add the Safe again to enrol
+with the current guard before turning enforcement back on.
 
 What keeps this honest:
 
@@ -60,6 +71,19 @@ same calls from Safe directly if the service is unavailable.
 | Confirm above | Large payments wait for owner passkey confirmations. Verification is not built yet, so these stay held. |
 | Authority delay | Owner, threshold, module, guard and co-signer changes wait (default 48 hours). |
 | Swap returns | Calls to contracts marked `swap` must return most of the value they take, by simulation. The share a swap is allowed to lose (10% by default) counts toward the outflow limit whatever the simulation shows, so the limit also caps how much can go through swaps. |
+
+## Browser regression test
+
+Run `npm ci`, `npx playwright install chromium`, then `npm run test:browser`. This needs
+`ALCHEMY_API_KEY` in the environment or .env, Anvil, and a local Postgres user with permission
+to create a scratch database. Ports 8567 and 8198 must be free.
+
+Chromium signs in with a disposable owner, enrols a Safe, saves a recipient, downloads the
+installation batch and checks the queue. The test executes that batch against the deployed
+contracts on a Base fork, checks a payment before and after approval, and verifies a second
+payment stays held. It also submits and retries a legacy approval on the fork. The local
+action reads the fork for both RPCs. A fixture supplies Safe Transaction Service records.
+This test spends no live funds.
 
 ## Layout
 

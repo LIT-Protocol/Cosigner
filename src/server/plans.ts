@@ -3,7 +3,7 @@
 import { encodeFunctionData, getAddress, keccak256, toHex, zeroAddress } from 'viem';
 import type { Address, Hex } from '../policy/types.js';
 import { signatureState } from './gates.js';
-import { guardAbi, safeAbi } from './onchain.js';
+import { LEGACY_GUARD, guardAbi, safeAbi } from './onchain.js';
 import type { SafeRow } from './worker.js';
 
 export type PlanKind = 'enable' | 'policy' | 'exit' | 'cancel-exit' | 'remove';
@@ -23,6 +23,7 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
   let steps: Step[];
   switch (kind) {
     case 'enable': {
+      if (guard.toLowerCase() === LEGACY_GUARD) throw new Error('Remove the old guard and re-enrol this Safe before enabling enforcement.');
       name = 'Turn on Lit Cosigner';
       const gs = safe.guard_state;
       const now = Date.now() / 1000;
@@ -111,7 +112,7 @@ export function plan(kind: PlanKind, safe: SafeRow, guard: Address, exitDelayDay
           data: encodeFunctionData({ abi: safeAbi, functionName: 'setGuard', args: [zeroAddress] }),
           what: 'Remove the guard from the Safe.',
         },
-        ...(safe.guard_state && safe.guard_state.cosigner.toLowerCase() !== zeroAddress
+        ...(guard.toLowerCase() !== LEGACY_GUARD && safe.guard_state && safe.guard_state.cosigner.toLowerCase() !== zeroAddress
           ? [{ to: guard, data: g('disable'), what: 'Clear this Safe’s configuration on the guard.' }]
           : []),
         ...(signatures.kind === 'blocked'

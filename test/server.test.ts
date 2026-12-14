@@ -11,13 +11,13 @@ import { Auth } from '../src/server/auth.js';
 import { signatureState } from '../src/server/gates.js';
 import { clientIp } from '../src/server/limit.js';
 import { notify } from '../src/server/notify.js';
-import { slotAddr } from '../src/server/onchain.js';
+import { LEGACY_GUARD, slotAddr } from '../src/server/onchain.js';
 import { plan } from '../src/server/plans.js';
 import { scanSafe } from '../src/server/scan.js';
 import { Worker, type SafeRow } from '../src/server/worker.js';
 
 const SAFE = '0x8f2a00000000000000000000000000000000c410' as Address;
-const GUARD = '0xcd693eb5e7d3a6303b3cabbbfe191b26081b5b84' as Address;
+const GUARD = '0x77327b3d2d5e8dc059f103c2f87bba277af563c6' as Address;
 const COSIGNER = '0x1111111111111111111111111111111111111111' as Address;
 const OLD_COSIGNER = '0x2222222222222222222222222222222222222222' as Address;
 const STRANGER = '0x4c10000000000000000000000000000000000090' as Address;
@@ -118,6 +118,10 @@ test('plan(enable) uses setup on a fresh or exited Safe and updates config on an
     ['0x2f2770db', '0x8bca14db', '0xe19a9dd9'], // disable, setup (14d), setGuard
   );
 
+  // The original deployment has no disable() method. Including it reverts the whole batch.
+  const legacy: SafeRow = { ...exited, guard: LEGACY_GUARD };
+  assert.deepEqual(plan('remove', legacy, LEGACY_GUARD).steps.map(x => x.to), [SAFE]);
+  assert.throws(() => plan('enable', legacy, LEGACY_GUARD), /re-enrol/);
   const remove = plan('remove', exited, GUARD);
   assert.deepEqual(
     remove.steps.map((s) => s.data.slice(0, 10)),

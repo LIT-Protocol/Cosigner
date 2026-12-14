@@ -39,9 +39,14 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
   const queued = s.transactions.filter((t: any) => t.status === 'queued').length;
   const check = async () => {
     setChecking(true);
-    await api(`/api/safes/${s.id}/check`, { method: 'POST', body: {} }).catch(() => {});
-    await load();
-    setChecking(false);
+    try {
+      await api(`/api/safes/${s.id}/check`, { method: 'POST', body: {} });
+      await load();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setChecking(false);
+    }
   };
 
   return (
@@ -131,8 +136,8 @@ function describe(e: any, s: any): string {
     const decimals = token ? t?.decimals : 18;
     const symbol = token ? (t?.symbol ?? `token ${short(token)}`) : p.native.symbol;
     if (decimals === undefined) return `${raw} units of ${symbol}`;
-    const n = Number(formatUnits(BigInt(raw), decimals));
-    return `${n.toLocaleString('en-US', { maximumFractionDigits: 6 })} ${symbol}`;
+    const [whole, fraction] = formatUnits(BigInt(raw), decimals).split('.');
+    return `${BigInt(whole!).toLocaleString('en-US')}${fraction ? '.' + fraction : ''} ${symbol}`;
   };
   switch (e.kind) {
     case 'nativeTransfer': return `Send ${amount(e.amount)} to ${name(e.to)}`;
@@ -154,7 +159,11 @@ function verdictOf(t: any, s: any): { label: string; tone: Tone; icon: IconName 
   if (t.eval_error && !v) return { label: 'Could not check', tone: 'warn', icon: 'alert' };
   if (s.nonce !== null && t.nonce > s.nonce) return { label: 'Queued', tone: 'neutral', icon: 'queue' };
   if (v?.decision === 'sign') {
-    if (s.enforcing && !t.approval_tx && !t.result?.approval?.signature) return { label: 'Checking', tone: 'neutral', icon: 'refresh' };
+    if (s.enforcing) {
+      if (t.approval_error) return { label: 'Approval failed', tone: 'bad', icon: 'alert' };
+      if (t.result?.approval?.validUntil * 1000 <= Date.now()) return { label: 'Approval expired', tone: 'warn', icon: 'clock' };
+      if (!t.approval_tx) return { label: t.result?.approval?.signature ? 'Posting approval' : 'Checking', tone: 'neutral', icon: 'refresh' };
+    }
     return { label: s.enforcing ? 'Co-signed' : 'Would co-sign', tone: 'good', icon: 'check' };
   }
   if (v?.decision === 'hold') return { label: 'Held', tone: 'warn', icon: 'clock' };
@@ -207,8 +216,8 @@ function TxRow({ t, s }: { t: any; s: any }) {
       {t.eval_error && <ErrorText>Last check failed and will be retried: {t.eval_error}</ErrorText>}
       {t.approval_error && <ErrorText>Posting the approval on-chain failed and will be retried: {t.approval_error}</ErrorText>}
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
-        {until && <span>Can be signed after {until.toLocaleString()}</span>}
-        {t.status === 'queued' && t.decision === 'sign' && t.result?.approval?.validUntil ? <span>Approved until {new Date(t.result.approval.validUntil * 1000).toLocaleString()}</span> : null}
+        {until && <span>Next eligible for review after {until.toLocaleString()}</span>}
+        {verdict.label === 'Co-signed' && t.result?.approval?.validUntil ? <span>Approved until {new Date(t.result.approval.validUntil * 1000).toLocaleString()}</span> : null}
         {v && v.outflowUsd > 0 ? <span>Moves {usd(v.outflowUsd)} out</span> : null}
         {t.approval_tx && t.approval_tx !== 'already' ? <a class={link} href={`${s.explorer}/tx/${t.approval_tx}`} target="_blank" rel="noopener">Approval<Icon name="external" class="size-3" /></a> : null}
         {t.execution_tx ? <a class={link} href={`${s.explorer}/tx/${t.execution_tx}`} target="_blank" rel="noopener">Execution<Icon name="external" class="size-3" /></a> : null}
@@ -227,7 +236,15 @@ function Activity({ s }: { s: any }) {
   return (
     <>
       <Card>
-        <CardHeader title="Queue" hint={s.enforcing ? 'Transactions waiting for signatures, with the co-signer’s verdict on each.' : 'Transactions waiting for signatures, and what the co-signer would do with each.'} />
+        <CardHeader title="Queue" hint={s.enforcing ? 'Safe counts owner signatures separately from the guard’s approval.' : 'Transactions waiting for signatures, and what the co-signer would do with each.'} />
+        {s.enforcing && (
+          <div class="px-5 py-3 text-sm">
+            <strong>Choose “Execute later” in Safe</strong> after signing, even if Safe says “fully signed”.
+            Gas estimation can fail while the guard is waiting. Leave the gas limit alone.
+            Click “Check now” here. Once the transaction shows “Co-signed” and enough owners have signed,
+            use “Open in Safe” and review the estimate again before executing.
+          </div>
+        )}
         {queue.length ? (
           <ul class="divide-y divide-line">{queue.map((t: any) => <TxRow key={t.safe_tx_hash} t={t} s={s} />)}</ul>
         ) : (
@@ -497,7 +514,7 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
         <>
           <p class={p}>Safe shows the transaction one more time. Click Send Batch, then sign with your wallet as you would any Safe transaction.</p>
           <Shot file="builder-3-send" alt="Transaction Builder’s review screen, with the Send Batch button outlined" />
-          {s.threshold > 1 && <p class={p}>Your Safe needs {s.threshold} signatures. After you sign, the transaction waits in Safe’s queue for the other owners. The last one to sign executes it.</p>}
+          {s.threshold > 1 && <p class={p}>Your Safe needs {s.threshold} signatures. After you sign, the transaction waits in Safe’s queue for the other owners. Once enough owners sign, check the Activity tab for any required co-signer approval before executing.</p>}
         </>
       ),
     },
@@ -745,7 +762,7 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
         kind="enable"
         query={`?exitDays=${days}`}
         title="Turn enforcement on"
-        done="Once it executes, the guard is installed and this page changes to Enforcing."
+        done="Once it executes, this page changes to Enforcing. For future payments, sign and choose “Execute later” in Safe. Check Activity for “Co-signed” before executing."
         reload={reload}
         before={{
           title: 'Before you start',

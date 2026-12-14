@@ -44,7 +44,7 @@ interface TxRow {
   /** Owner signatures the Safe Transaction Service holds for it. */
   confirmations: number;
   decision: string | null;
-  result: ActionResult | null;
+  result: (Omit<ActionResult, 'approval'> & { approval: { signature: Hex; validUntil?: number } | null }) | null;
   first_seen: ActionResult['firstSeen'];
   policy_hash: string | null;
   evaluated_at: Date | null;
@@ -230,7 +230,7 @@ export class Worker {
       );
       for (const t of rows) {
         const approval = t.result?.approval;
-        if (!approval || approval.validUntil <= Math.floor(Date.now() / 1000)) continue;
+        if (!live.has(t.safe_tx_hash) || !approval || (approval.validUntil !== undefined && approval.validUntil <= Math.floor(Date.now() / 1000))) continue;
         try {
           const tx = await this.chainView.relayApproval(safe.chain_id, guard, safe.address, t.safe_tx_hash, approval.validUntil, approval.signature);
           await this.db.query('update transactions set approval_tx = $2, approval_error = null where id = $1', [t.id, tx]);
@@ -329,7 +329,7 @@ export class Worker {
       const decision = result.verdict.decision;
       await this.db.query(
         `update transactions set decision = $2, result = $3, first_seen = coalesce(first_seen, $4), policy_hash = $5,
-                evaluated_at = now(), eval_error = null, approval_tx = null where id = $1`,
+                evaluated_at = now(), eval_error = null, approval_tx = null, approval_error = null where id = $1`,
         [t.id, decision, JSON.stringify(result), result.firstSeen ? JSON.stringify(result.firstSeen) : null, safe.policy_hash],
       );
       console.log(`${chain(safe.chain_id).name} ${safe.address} nonce ${t.nonce}: ${decision}`);
@@ -338,7 +338,7 @@ export class Worker {
       // usually clears. It is not worth an alert.
       const unsettled = decision === 'refuse' && result.verdict.reasons.every((r) => r.level !== 'refuse' || r.rule === 'facts');
       if (safe.webhook_url && !unsettled && t.notified !== decision && (decision !== 'sign' || t.notified !== null || enforcing)) {
-        const word = decision === 'sign' ? (enforcing ? 'Co-signed' : 'Would co-sign') : decision === 'hold' ? 'Held' : enforcing ? 'Refused' : 'Would refuse';
+        const word = decision === 'sign' ? (enforcing ? 'Policy passed, awaiting on-chain approval' : 'Would co-sign') : decision === 'hold' ? 'Held' : enforcing ? 'Refused' : 'Would refuse';
         const why = result.verdict.reasons.filter((r) => r.level === 'refuse' || r.level === 'hold').map((r) => `• ${r.message}`);
         await notify(
           safe.webhook_url,
