@@ -20,7 +20,6 @@ security audits; there is no external third-party audit report yet.
 4. If the transaction passes, the action signs an approval. Anyone can post it to the
    `CosignerGuard` contract (`contracts/`), which otherwise blocks execution. An approval lapses
    after a day (an hour for a swap), and the service renews it while the transaction waits.
-
 5. Open **Activity** in Lit Cosigner and click **Check now**. A held payment shows when the
    delay ends. Wait for **Co-signed** and the required owner signatures, then use **Open in Safe**
    to review the transaction and gas estimate again before executing.
@@ -83,7 +82,30 @@ installation batch and checks the queue. The test executes that batch against th
 contracts on a Base fork, checks a payment before and after approval, and verifies a second
 payment stays held. It also submits and retries a legacy approval on the fork. The local
 action reads the fork for both RPCs. A fixture supplies Safe Transaction Service records.
-This test spends no live funds.
+This test spends no live funds. A second Safe uses version 1.5.0 with the original guard to
+exercise the old three-argument approval, retry and execution at nonce 2.
+
+### Live browser test on Base
+
+This opt-in test spends real ETH. Give a dedicated test wallet enough Base ETH for gas
+and a 0.0000005 ETH payment back to itself. Set `BROWSER_TEST_KEY` and `ALCHEMY_API_KEY`
+in a private local environment. Never put the owner key on Railway. Run
+
+```sh
+CONFIRM_LIVE_BASE=yes SERVICE_URL=https://cosigner.litprotocol.com npm run test:browser:live
+```
+
+Each run creates a new 1-of-1 Safe. Chromium signs in, adds the Safe, saves the test
+recipient and downloads the installation file. The harness verifies the batch and submits
+it with viem, so the test skips Transaction Builder's import screen. It then drives
+app.safe.global with a test wallet, signs the exact payment, chooses **Execute later**,
+checks Cosigner, reopens the proposal and executes it. The test checks the guard expiry,
+Safe event, nonce, balance and dashboard execution link. Screenshots go in
+`dist/browser/<Safe address>/`. The hosted UI can change independently of this repo.
+
+The script leaves the disposable Safe enrolled for inspection. Each enrolment consumes
+polling quota. After checking the results, retire the empty test Safe and stop watching
+it. Never reuse a retired test Safe for funds.
 
 ## Layout
 

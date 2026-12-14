@@ -2,6 +2,7 @@ node_modules
 dist
 .git
 .env
+.env.*
 contracts/out
 contracts/cache
 contracts/lib

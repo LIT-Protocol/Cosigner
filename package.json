@@ -17,7 +17,8 @@
     "build:web": "tsx scripts/build-web.ts",
     "release:action": "tsx scripts/release-action.ts",
     "live-enforce": "tsx --env-file=.env scripts/live-enforce.ts",
-    "test:browser": "npm run build && node --env-file-if-exists=.env test/browser/run.mjs"
+    "test:browser": "npm run build && node --env-file-if-exists=.env test/browser/run.mjs",
+    "test:browser:live": "node --env-file-if-exists=.env --import tsx test/browser/live.mjs"
   },
   "dependencies": {
     "pg": "^8.23.1",

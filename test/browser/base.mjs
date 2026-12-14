@@ -38,24 +38,37 @@ export const sent = async (hash) => {
   console.log('Confirmed', hash);
   return receipt;
 };
-export async function createSafe() {
+export async function createSafe(v15 = false) {
   assert.equal(await rpc.getChainId(), 8453);
   const initializer = encodeFunctionData({
     abi,
     functionName: 'setup',
-    args: [[owner.address], 1n, zeroAddress, '0x', '0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99', zeroAddress, 0n, zeroAddress],
+    args: [
+      [owner.address],
+      1n,
+      zeroAddress,
+      '0x',
+      v15 ? '0x3EfCBb83A4A7AfcB4F68D501E2c2203a38be77f4' : '0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99',
+      zeroAddress,
+      0n,
+      zeroAddress,
+    ],
   });
   const receipt = await sent(
     await wallet.writeContract({
       address: '0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67',
       abi,
       functionName: 'createProxyWithNonce',
-      args: ['0x29fcB43b46531BcA003ddC8FCB67FFE91900C762', initializer, BigInt(Date.now())],
+      args: [
+        v15 ? '0xEdd160fEBBD92E350D4D398fb636302fccd67C7e' : '0x29fcB43b46531BcA003ddC8FCB67FFE91900C762',
+        initializer,
+        BigInt(Date.now()),
+      ],
     }),
   );
   const safe = parseEventLogs({ abi, eventName: 'ProxyCreation', logs: receipt.logs })[0].args.proxy;
   console.log('Test Safe', safe);
-  await sent(await wallet.sendTransaction({ to: safe, value: parseEther('0.000001') }));
+  await sent(await wallet.sendTransaction({ to: safe, value: parseEther(fork ? '0.000001' : '0.0000005') }));
   return safe;
 }
 

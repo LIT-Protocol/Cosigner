@@ -98,6 +98,27 @@ try {
   await check();
   await d.getByText(/Send 0\.0000005 ETH to Test owner/).waitFor({ timeout: 4000 });
   await d.getByText('Co-signed', { exact: true }).waitFor({ timeout: 4000 });
+  // Replay only the dashboard response to cover short-lived or exceptional relay states.
+  // The real approval and execution below still go through the deployed guard on Anvil.
+  const endpoint = /\/api\/safes\/\d+$/;
+  for (const label of ['Posting approval', 'Approval failed', 'Approval expired']) {
+    await d.route(endpoint, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      const queued = json.transactions.find((t) => t.status === 'queued');
+      if (label === 'Approval expired') queued.result.approval.validUntil = 1;
+      else queued.approval_tx = null;
+      if (label === 'Approval failed') queued.approval_error = 'test failure';
+      await route.fulfill({ response, json });
+    });
+    await d.reload();
+    await d.getByText(label, { exact: true }).waitFor();
+    assert.equal(await d.getByText('Co-signed', { exact: true }).count(), 0);
+    assert.equal(await d.getByText(/Approved until/).count(), 0);
+    await d.unroute(endpoint);
+  }
+  await d.reload();
+  await d.getByText('Co-signed', { exact: true }).waitFor();
   assert.equal((await pay.simulate()).result, true);
   await pay.run();
   const hold = await add(mk('0x0000000000000000000000000000000000001234', 500000000000n, 2n));
