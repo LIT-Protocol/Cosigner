@@ -16,7 +16,8 @@
     "deploy-guard": "tsx --env-file=.env scripts/deploy-guard.ts",
     "build:web": "tsx scripts/build-web.ts",
     "release:action": "tsx scripts/release-action.ts",
-    "live-enforce": "tsx --env-file=.env scripts/live-enforce.ts"
+    "live-enforce": "tsx --env-file=.env scripts/live-enforce.ts",
+    "test:browser": "npm run build && node --env-file-if-exists=.env test/browser/run.mjs"
   },
   "dependencies": {
     "pg": "^8.23.1",
@@ -27,6 +28,7 @@
     "@types/node": "^26.6.7",
     "@types/pg": "^8.23.1",
     "esbuild": "^0.28.2",
+    "playwright": "^1.65.2",
     "preact": "^11.2.0",
     "tailwindcss": "^4.3.5",
     "tsx": "^4.23.15",

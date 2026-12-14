@@ -9,6 +9,14 @@ import { GUARD_SLOT } from '../facts/collect.js';
 const FALLBACK_SLOT = '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5';
 import type { Address, Hex } from '../policy/types.js';
 
+// Existing enrolments are pinned to their guard and frozen action. The first deployment
+// predates expiry and generations. Never infer this ABI from a failed RPC call.
+export const LEGACY_GUARD = '0xcd693eb5e7d3a6303b3cabbbfe191b26081b5b84';
+const legacyAbi = parseAbi([
+  'function approved(address safe, bytes32 safeTxHash) view returns (bool)',
+  'function approve(address safe, bytes32 safeTxHash, bytes signature)',
+]);
+
 export const guardAbi = parseAbi([
   'struct Config { address cosigner; uint32 exitDelay; uint64 disableAt; bytes32 policyHash; }',
   'function config(address safe) view returns (Config)',
@@ -90,7 +98,7 @@ export class Onchain {
       c.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold' }),
       c.getStorageAt({ address: safe, slot: GUARD_SLOT as Hex }),
       guard ? c.readContract({ address: guard, abi: guardAbi, functionName: 'config', args: [safe] }) : null,
-      guard ? c.readContract({ address: guard, abi: guardAbi, functionName: 'generation', args: [safe] }).catch(() => null) : null,
+      guard && guard.toLowerCase() !== LEGACY_GUARD ? c.readContract({ address: guard, abi: guardAbi, functionName: 'generation', args: [safe] }).catch(() => null) : null,
       c.readContract({ address: safe, abi: safeAbi, functionName: 'VERSION' }).catch(() => null),
       c
         .readContract({ address: safe, abi: safeAbi, functionName: 'getModulesPaginated', args: ['0x0000000000000000000000000000000000000001', 50n] })
@@ -140,21 +148,27 @@ export class Onchain {
   }
 
   /** Posts the co-signer's approval to the guard, unless it is already there. Returns the tx hash. */
-  async relayApproval(chainId: number, guard: Address, safe: Address, safeTxHash: Hex, validUntil: number, signature: Hex): Promise<Hex | 'already'> {
+  async relayApproval(chainId: number, guard: Address, safe: Address, safeTxHash: Hex, validUntil: number | undefined, signature: Hex): Promise<Hex | 'already'> {
     if (!this.relayerKey) throw new Error('no relayer key configured');
     const c = this.client(chainId);
-    const onchain = await c.readContract({ address: guard, abi: guardAbi, functionName: 'approvedUntil', args: [safe, safeTxHash] });
-    if (onchain >= BigInt(validUntil)) return 'already';
+    let data: Hex;
+    if (guard.toLowerCase() === LEGACY_GUARD) {
+      if (validUntil !== undefined) throw new Error('Unexpected expiring approval for legacy guard');
+      if (await c.readContract({ address: guard, abi: legacyAbi, functionName: 'approved', args: [safe, safeTxHash] })) return 'already';
+      data = encodeFunctionData({ abi: legacyAbi, functionName: 'approve', args: [safe, safeTxHash, signature] });
+    } else {
+      if (!validUntil) throw new Error('Missing approval expiry');
+      const onchain = await c.readContract({ address: guard, abi: guardAbi, functionName: 'approvedUntil', args: [safe, safeTxHash] });
+      if (onchain >= BigInt(validUntil)) return 'already';
+      data = encodeFunctionData({ abi: guardAbi, functionName: 'approve', args: [safe, safeTxHash, BigInt(validUntil), signature] });
+    }
     const info = chain(chainId);
     const wallet = createWalletClient({
       account: privateKeyToAccount(this.relayerKey),
       transport: http(this.url(chainId)),
       chain: { id: chainId, name: info.name, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: { default: { http: [] } } },
     });
-    const hash = await wallet.sendTransaction({
-      to: guard,
-      data: encodeFunctionData({ abi: guardAbi, functionName: 'approve', args: [safe, safeTxHash, BigInt(validUntil), signature] }),
-    });
+    const hash = await wallet.sendTransaction({ to: guard, data });
     const receipt = await c.waitForTransactionReceipt({ hash, timeout: 120_000 });
     if (receipt.status !== 'success') throw new Error(`approval transaction ${hash} reverted`);
     return hash;
