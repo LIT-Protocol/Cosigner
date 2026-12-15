@@ -18,20 +18,35 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
   const [s, setS] = useState<any>(null);
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
+  const live = tab === 'enforcement';
+  const request = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++request.current;
     try {
-      setS(await api(`/api/safes/${id}`));
+      const next = await api(`/api/safes/${id}${live ? '?live=1' : ''}`);
+      if (seq !== request.current) return;
+      setS(next);
       setError('');
     } catch (e: any) {
-      setError(e.message);
+      if (seq === request.current) setError(e.message);
     }
-  }, [id]);
+  }, [id, live]);
   useEffect(() => {
     setS(null);
     void load();
-    const t = setInterval(() => void load(), 20_000);
-    return () => clearInterval(t);
-  }, [load]);
+    const refresh = () => { if (!document.hidden) void load(); };
+    const t = setInterval(refresh, 20_000);
+    if (live) {
+      window.addEventListener('focus', refresh);
+      document.addEventListener('visibilitychange', refresh);
+    }
+    return () => {
+      request.current++;
+      clearInterval(t);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [load, live]);
 
   if (!s) return error ? <Card class="p-6"><ErrorText>{error}</ErrorText><p class="mt-3"><a class="text-accent underline" href="#/">Back to your Safes</a></p></Card> : <Spinner />;
 
@@ -40,7 +55,7 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
   const check = async () => {
     setChecking(true);
     try {
-      await api(`/api/safes/${s.id}/check`, { method: 'POST', body: {} });
+      if (!live) await api(`/api/safes/${s.id}/check`, { method: 'POST', body: {} });
       await load();
     } catch (e: any) {
       setError(e.message);
@@ -86,7 +101,7 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
         <div class="flex min-w-0 flex-col gap-6">
           {active === 'activity' && <Activity s={s} />}
           {active === 'rules' && <Rules key={`${s.id}:${s.policyHash}:${s.pendingPolicyHash ?? ''}`} s={s} reload={load} />}
-          {active === 'enforcement' && <Enforcement s={s} reload={load} />}
+          {active === 'enforcement' && <Enforcement key={`${s.id}:${modeOf(s)}:${s.guardState?.disableAt}`} s={s} reload={load} check={check} checking={checking} checkError={error} />}
           {active === 'settings' && <Settings s={s} reload={load} />}
         </div>
         <Rail s={s} me={me} />
@@ -236,10 +251,10 @@ function Activity({ s }: { s: any }) {
   return (
     <>
       <Card>
-        <CardHeader title="Queue" hint={s.enforcing ? 'Safe counts owner signatures separately from the guard’s approval.' : 'Transactions waiting for signatures, and what the co-signer would do with each.'} />
+        <CardHeader title="Queue" hint={s.enforcing ? 'For payments, Safe counts owner signatures separately from the guard’s approval.' : 'Transactions waiting for signatures, and what the co-signer would do with each.'} />
         {s.enforcing && (
           <div class="px-5 py-3 text-sm">
-            <strong>Choose “Execute later” in Safe</strong> after signing, even if Safe says “fully signed”.
+            <strong>Choose “Execute later” in Safe</strong> after signing a payment, even if Safe says “fully signed”.
             Gas estimation can fail while the guard is waiting. Leave the gas limit alone.
             Click “Check now” here. Once the transaction shows “Co-signed” and enough owners have signed,
             use “Open in Safe” and review the estimate again before executing.
@@ -428,6 +443,12 @@ function Shot({ file, alt }: { file: string; alt: string }) {
   return <img src={`/guide/${file}.png`} alt={alt} width={1908} height={840} loading="lazy" class="w-full rounded-lg border border-line" />;
 }
 
+interface CheckProps {
+  check: () => Promise<void>;
+  checking: boolean;
+  checkError: string;
+}
+
 interface GuideStep {
   title: string;
   body: ComponentChildren;
@@ -440,7 +461,7 @@ interface GuideStep {
  * Transaction Builder, drop the file in, create and send the batch, sign. Every step is on the
  * page at once, so the owner can see where the file goes before downloading it.
  */
-function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }: { s: any; kind: string; query?: string; title: string; before?: GuideStep; done: string; reload: () => Promise<void>; onClose?: () => void }) {
+function SafeGuide({ s, kind, query = '', title, before, done, check, checking, checkError, onClose }: { s: any; kind: string; query?: string; title: string; before?: GuideStep; done: string; onClose?: () => void } & CheckProps) {
   const [plan, setPlan] = useState<any>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -463,6 +484,7 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
   const count: number = plan?.steps.length ?? 1;
   const p = 'text-[13.5px] text-muted';
 
+  const needsApproval = kind === 'policy' || kind === 'cancel-exit';
   const steps: GuideStep[] = [
     {
       title: 'Download the transaction file',
@@ -514,19 +536,34 @@ function SafeGuide({ s, kind, query = '', title, before, done, reload, onClose }
         <>
           <p class={p}>Safe shows the transaction one more time. Click Send Batch, then sign with your wallet as you would any Safe transaction.</p>
           <Shot file="builder-3-send" alt="Transaction Builder’s review screen, with the Send Batch button outlined" />
-          {s.threshold > 1 && <p class={p}>Your Safe needs {s.threshold} signatures. After you sign, the transaction waits in Safe’s queue for the other owners. Once enough owners sign, check the Activity tab for any required co-signer approval before executing.</p>}
+          {s.threshold > 1 && <p class={p}>Your Safe needs {s.threshold} signatures. If more signatures are needed, the other owners can sign in Safe’s queue.</p>}
         </>
       ),
     },
     {
-      title: 'Wait for it to execute',
+      title: 'Review gas and execute in Safe',
       body: (
         <>
-          <p class={p}>{done} This page checks every 20 seconds and updates by itself.</p>
+          {needsApproval ? (
+            <p class={p}>Safe’s “fully signed” message counts owner signatures. This change also needs co-signer approval. Choose <strong>Execute later</strong> and open <a class="underline" href={`#/safe/${s.id}/activity`}>Activity</a>. Click <strong>Check now</strong> or let Cosigner check in the background. Once you see <strong>Co-signed</strong>, reopen the transaction in Safe.</p>
+          ) : (
+            <p class={p}>{kind === 'exit' ? 'Starting the exit needs no co-signer approval. The timer starts only when the transaction executes.' : kind === 'remove' ? 'The exit delay has passed. Removing the guard needs no co-signer approval.' : 'The guard takes effect after installation. You can execute this setup without waiting for Cosigner.'}</p>
+          )}
+          <p class={p}>Once enough owners have signed, Safe may show a gas screen. Give the estimate a moment to load. If the details and fee look right and there’s no failure warning, click <strong>Execute</strong> and confirm in your wallet if prompted.</p>
+          <p class={p}>If Safe still says “Cannot estimate” or warns the transaction will fail, choose <strong>Execute later</strong>. Reopen it from the queue and check the warning before trying again. Don’t override the gas limit.</p>
+        </>
+      ),
+    },
+    {
+      title: 'Check the result in Cosigner',
+      body: (
+        <>
+          <p class={p}>{done} This page refreshes every 20 seconds. Click Check now to check the chain sooner.</p>
           <div class="flex flex-wrap items-center gap-3">
-            <Button icon="refresh" onClick={() => reload()}>Check now</Button>
+            <Button icon="refresh" busy={checking} onClick={check}>{checking ? 'Checking' : 'Check now'}</Button>
             <a class="text-[13.5px] font-medium text-accent hover:underline" href={`https://app.safe.global/transactions/queue?safe=${SAFE_PREFIX[s.chainId]}:${getAddress(s.address)}`} target="_blank" rel="noopener">Open the queue in Safe</a>
           </div>
+          {checkError ? <ErrorText>{checkError}</ErrorText> : s.checkedAt && <p class={p} role="status">Guard checked at {new Date(s.checkedAt).toLocaleTimeString()}.</p>}
         </>
       ),
     },
@@ -569,13 +606,23 @@ const waitText = (seconds: number) => {
   return `${n} ${seconds >= 86400 ? 'day' : 'hour'}${n === 1 ? '' : 's'}`;
 };
 
-/** The three stages of taking the guard off a Safe. `at` is the one the owner is on. */
+function ExitCountdown({ until }: { until: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.ceil(until - now / 1000));
+  const hours = Math.floor(seconds / 3600);
+  return <span class="tabular-nums">{seconds ? `${hours}h ${Math.floor(seconds / 60) % 60}m ${seconds % 60}s remaining` : 'Checking exit status…'}</span>;
+}
+
 function UninstallSteps({ at, g }: { at: 1 | 2 | 3; g: any }) {
   const until = g?.disableAt ? new Date(g.disableAt * 1000).toLocaleString() : '';
   const stages = [
     { title: 'Start the exit', body: 'One transaction, signed by your owners in Safe. It never needs the co-signer.' },
     {
-      title: at === 1 ? `Wait ${waitText(g?.exitDelay ?? 0)}` : 'Wait out the exit delay',
+      title: at === 2 ? <ExitCountdown until={g.disableAt} /> : at === 1 ? `Wait ${waitText(g?.exitDelay ?? 0)}` : 'Exit delay complete',
       body: at === 2 ? `The guard stops enforcing on ${until}. Until then every transaction still needs the co-signer.` : at === 3 ? 'The delay has passed. The guard no longer blocks anything.' : 'The rules stay enforced during the wait, so nobody can rush the guard off your Safe.',
     },
     { title: 'Remove the guard', body: 'A second transaction takes the guard off your Safe. Come back to this page for it.' },
@@ -600,7 +647,7 @@ function UninstallSteps({ at, g }: { at: 1 | 2 | 3; g: any }) {
   );
 }
 
-function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
+function Enforcement({ s, reload, check, checking, checkError }: { s: any; reload: () => Promise<void> } & CheckProps) {
   const g = s.guardState;
   const mode = modeOf(s);
   const [days, setDays] = useState('7');
@@ -638,7 +685,7 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
         title: 'The last step',
         body: (
           <>
-            <p class="text-[13.5px] text-muted">The exit delay has passed, so this transaction needs no co-signer approval. It takes the guard off your Safe and clears its settings.</p>
+            <p class="text-[13.5px] text-muted">The exit delay has passed, so this transaction needs no co-signer approval. It takes the guard off your Safe.</p>
             <UninstallSteps at={3} g={g} />
           </>
         ),
@@ -646,7 +693,7 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
     },
   };
   const open = (kind: string, label: string, variant: 'primary' | 'secondary' = 'secondary') => <Button variant={variant} onClick={() => setGuide(kind)}>{label}</Button>;
-  const active = guide && GUIDES[guide] ? <SafeGuide key={guide} s={s} kind={guide} title={GUIDES[guide]!.title} before={GUIDES[guide]!.before} done={GUIDES[guide]!.done} reload={reload} onClose={() => setGuide(null)} /> : null;
+  const active = guide && GUIDES[guide] ? <SafeGuide key={guide} s={s} kind={guide} title={GUIDES[guide]!.title} before={GUIDES[guide]!.before} done={GUIDES[guide]!.done} check={check} checking={checking} checkError={checkError} onClose={() => setGuide(null)} /> : null;
 
   if (!s.guard) {
     return <Card><Empty icon="shield" title={`Enforcement is not available on ${s.chain} yet`}>The guard contract is not deployed there, so this Safe can only be watched for now.</Empty></Card>;
@@ -664,7 +711,7 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
                 <p class="text-muted">
                   {mode === 'exiting'
                     ? `The guard stops enforcing on ${new Date(g.disableAt * 1000).toLocaleString()}. Until then every transaction still needs the co-signer.`
-                    : `Every transaction from this Safe needs the co-signer’s approval. Leaving takes ${exitDays} day${exitDays === 1 ? '' : 's'}.`}
+                    : `Payments from this Safe need the co-signer’s approval. Leaving takes ${exitDays} day${exitDays === 1 ? '' : 's'}.`}
                 </p>
               </div>
             </div>
@@ -763,7 +810,7 @@ function Enforcement({ s, reload }: { s: any; reload: () => Promise<void> }) {
         query={`?exitDays=${days}`}
         title="Turn enforcement on"
         done="Once it executes, this page changes to Enforcing. For future payments, sign and choose “Execute later” in Safe. Check Activity for “Co-signed” before executing."
-        reload={reload}
+        check={check} checking={checking} checkError={checkError}
         before={{
           title: 'Before you start',
           body: (

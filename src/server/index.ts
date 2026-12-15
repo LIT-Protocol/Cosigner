@@ -138,6 +138,7 @@ function present(safe: SafeRow & { polled_at?: Date; poll_error?: string; queued
 
 const txColumns = `id, safe_tx_hash, nonce, tx, proposed_at, confirmations, status, execution_tx, decision,
   result, evaluated_at, eval_error, approval_tx, approval_error`;
+const liveStatusLimit = new RateLimit(30, 60_000);
 const lastCheck = new Map<number, number>();
 
 async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise<unknown> {
@@ -261,6 +262,20 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
 
   if (!sub && method === 'GET') {
     const txs = await db.query(`select ${txColumns} from transactions where safe_id = $1 order by (status = 'queued') desc, nonce desc, id desc limit 60`, [safe.id]);
+    if (guard && url.searchParams.get('live') === '1') {
+      // The guide needs the installation and exit state even while the transaction worker
+      // is between polls. Leave its persisted generation and approval bookkeeping alone.
+      if (!liveStatusLimit.take(`${safe.id}:${who.kind === 'owner' ? who.address : 'admin'}`)) {
+        throw new HttpError(429, 'Too many checks. Try again in a minute.');
+      }
+      const live = await chainView.safeState(safe.chain_id, safe.address, guard).catch(() => null);
+      if (!live) throw new HttpError(503, 'Could not read the guard on-chain. Try again shortly.');
+      const current = present({
+        ...safe, guard_state: live.guard, nonce: live.nonce, owners: live.owners,
+        info: { ...safe.info, threshold: live.threshold, modules: live.modules, fallbackHandler: live.fallbackHandler },
+      });
+      return { ...current, transactions: txs.rows, checkedAt: Date.now() };
+    }
     return { ...present(safe), transactions: txs.rows };
   }
 
