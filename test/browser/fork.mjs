@@ -3,7 +3,7 @@ import { owner, service, createSafe, enroll, rpc, wallet, sent, abi } from './ba
 import { zeroAddress, encodePacked, concat, encodeFunctionData, parseAbi } from 'viem';
 import { safeTxHash } from '../../src/safe/hash.ts';
 import { txToJson } from '../../src/policy/canonical.ts';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 assert(process.env.FORK_QUEUE && process.env.LOCAL_FORK === '1');
 await rpc.request({ method: 'anvil_setBalance', params: [owner.address, '0x100000000000000'] });
@@ -129,6 +129,42 @@ try {
   await d.getByText('Executed', { exact: true }).waitFor();
   await d.getByText(/Choose “Execute later”/).waitFor();
   assert.equal(await rpc.getBalance({ address: safe }), 500000000000n);
+  // Start the exit at the held payment's nonce, with no approval or worker poll.
+  await d.getByRole('link', { name: 'Enforcement', exact: true }).click();
+  const button = (name) => d.getByRole('button', { name, exact: true });
+  await button('Uninstall the guard').click();
+  await d.getByText(/Starting the exit needs no co-signer approval/).waitFor();
+  await d.getByText(/Give the estimate a moment/).waitFor();
+  await d.getByText(/Don’t override the gas limit/).waitFor();
+  const download = d.waitForEvent('download');
+  await button('Download the file').click();
+  const batch = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+  assert.equal(batch.transactions.length, 1);
+  const [exit] = batch.transactions;
+  assert.equal(exit.data, '0x23dc6d9a');
+  assert.equal(exit.value, '0');
+  const start = await add(mk(exit.to, 0n, 2n, exit.data));
+  assert.equal((await start.simulate()).result, true);
+  const liveRead = () => d.waitForResponse((r) => r.url().endsWith('?live=1') && r.request().method() === 'GET');
+  const manual = liveRead();
+  await button('Check now').last().click();
+  assert.equal((await manual).status(), 200);
+  await d.getByText(/Guard checked at/).waitFor();
+  await start.run();
+  // The server's five-minute worker still has the pre-exit snapshot. Leave the guide
+  // untouched and require its own 20-second refresh to discover the exit on-chain.
+  await d.getByText('Your owners started an exit').waitFor({ timeout: 26000 });
+  const countdown = d.getByText(/s remaining$/);
+  const before = await countdown.innerText();
+  await d.waitForTimeout(1200);
+  assert.notEqual(await countdown.innerText(), before);
+  const focus = liveRead();
+  await d.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal((await focus).status(), 200);
+  assert.equal(await button('Download again').count(), 0);
+  await button('Cancel the exit').click();
+  await d.getByText(/This change also needs co-signer approval/).waitFor();
+  console.log('Exit executed without approval and guide refreshed from chain');
   await import('./legacy.mjs');
   console.log('PASS');
 } catch (e) {
