@@ -1,7 +1,7 @@
 // One Safe: its queue, rules, enforcement and settings.
 import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { formatUnits, getAddress } from 'viem';
+import { encodeFunctionData, formatUnits, getAddress, parseAbi } from 'viem';
 import type { Policy } from '../../src/policy/types.js';
 import { analytics, api, cx, download, modeOf, SAFE_PREFIX, short, usd, type Me } from './lib.js';
 import { Address, Badge, Button, Callout, Card, CardHeader, Empty, ErrorText, Fact, Field, Icon, Input, ModeBadge, NumberField, Select, Spinner, Switch, type IconName } from './ui.js';
@@ -32,7 +32,7 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
     }
   }, [id, live]);
   useEffect(() => {
-    setS(null);
+    setS((cur: any) => (cur && String(cur.id) === String(id) ? cur : null));
     void load();
     const refresh = () => { if (!document.hidden) void load(); };
     const t = setInterval(refresh, 20_000);
@@ -99,7 +99,7 @@ export function SafePage({ id, tab, me }: { id: string; tab: string; me: Me }) {
 
       <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
         <div class="flex min-w-0 flex-col gap-6">
-          {active === 'activity' && <Activity s={s} />}
+          {active === 'activity' && <Activity s={s} reload={load} />}
           {active === 'rules' && <Rules key={`${s.id}:${s.policyHash}:${s.pendingPolicyHash ?? ''}`} s={s} reload={load} />}
           {active === 'enforcement' && <Enforcement key={`${s.id}:${modeOf(s)}:${s.guardState?.disableAt}`} s={s} reload={load} check={check} checking={checking} checkError={error} />}
           {active === 'settings' && <Settings s={s} reload={load} />}
@@ -196,7 +196,18 @@ const REASON: Record<string, { icon: IconName; ink: string }> = {
 };
 const STRIPE: Record<Tone, string> = { neutral: 'bg-line-strong', good: 'bg-good', warn: 'bg-warn', bad: 'bg-bad' };
 
-function TxRow({ t, s }: { t: any; s: any }) {
+const RELAY_LEGACY_GUARD = '0xcd693eb5e7d3a6303b3cabbbfe191b26081b5b84';
+const RELAY_APPROVE_ABI = parseAbi([
+  'function approve(address safe, bytes32 safeTxHash, uint64 validUntil, bytes signature)',
+]);
+const RELAY_LEGACY_APPROVE_ABI = parseAbi([
+  'function approve(address safe, bytes32 safeTxHash, bytes signature)',
+]);
+
+function TxRow({ t, s, reload }: { t: any; s: any; reload: () => Promise<void> }) {
+  const [relaying, setRelaying] = useState(false);
+  const [relayNote, setRelayNote] = useState('');
+  const [relayErr, setRelayErr] = useState('');
   const v = t.result?.verdict;
   const verdict = verdictOf(t, s);
   const effects: any[] = t.result?.effects ?? [];
@@ -207,6 +218,48 @@ function TxRow({ t, s }: { t: any; s: any }) {
   const reasons: any[] = behind ? [{ level: 'hold', message: `Waiting behind transaction #${s.nonce}. It is checked when it reaches the front.` }] : (v?.reasons ?? []);
   const until = v?.decision === 'hold' && v.holdUntil ? new Date(v.holdUntil * 1000) : null;
   const link = 'inline-flex items-center gap-1 text-muted underline decoration-line-strong underline-offset-2 hover:text-fg';
+
+  const approval = t.result?.approval;
+  const approvalFresh = !!approval?.signature && (!approval.validUntil || approval.validUntil * 1000 > Date.now());
+  const canSelfRelay =
+    s.enforcing &&
+    s.guard &&
+    t.status === 'queued' &&
+    !behind &&
+    v?.decision === 'sign' &&
+    !t.approval_tx &&
+    approvalFresh &&
+    (!!t.approval_error || verdict.label === 'Posting approval');
+
+  const selfRelay = async () => {
+    setRelayErr('');
+    setRelayNote('');
+    const eth = (window as any).ethereum;
+    if (!eth) return setRelayErr('No browser wallet found.');
+    setRelaying(true);
+    try {
+      const [from] = await eth.request({ method: 'eth_requestAccounts' });
+      const wantChain = `0x${Number(s.chainId).toString(16)}`;
+      const curChain = await eth.request({ method: 'eth_chainId' });
+      if (String(curChain).toLowerCase() !== wantChain.toLowerCase()) {
+        await eth.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: wantChain }] });
+      }
+      const data =
+        s.guard.toLowerCase() === RELAY_LEGACY_GUARD
+          ? encodeFunctionData({ abi: RELAY_LEGACY_APPROVE_ABI, functionName: 'approve', args: [s.address, t.safe_tx_hash, approval.signature] })
+          : encodeFunctionData({
+              abi: RELAY_APPROVE_ABI,
+              functionName: 'approve',
+              args: [s.address, t.safe_tx_hash, BigInt(approval.validUntil), approval.signature],
+            });
+      const txHash = await eth.request({ method: 'eth_sendTransaction', params: [{ from, to: s.guard, data }] });
+      setRelayNote(`Approval submitted (${short(txHash)}). Click Check now once confirmed.`);
+      void reload();
+    } catch (e: any) {
+      setRelayErr(e?.code === 4001 ? 'Transaction cancelled in wallet.' : (e?.message ?? 'Could not submit approval.'));
+    }
+    setRelaying(false);
+  };
 
   return (
     <li class="relative flex flex-col gap-3 py-4 pr-5 pl-6">
@@ -230,6 +283,16 @@ function TxRow({ t, s }: { t: any; s: any }) {
       )}
       {t.eval_error && <ErrorText>Last check failed and will be retried: {t.eval_error}</ErrorText>}
       {t.approval_error && <ErrorText>Posting the approval on-chain failed and will be retried: {t.approval_error}</ErrorText>}
+      {canSelfRelay && (
+        <div class="flex flex-wrap items-center gap-3">
+          <Button size="sm" variant="secondary" busy={relaying} onClick={selfRelay}>
+            {relaying ? 'Submitting' : 'Post approval with my wallet'}
+          </Button>
+          <span class="text-xs text-muted">Anyone can post the co-signer’s signed approval directly on-chain.</span>
+        </div>
+      )}
+      {relayNote && <p class="text-xs text-good">{relayNote}</p>}
+      {relayErr && <ErrorText>{relayErr}</ErrorText>}
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
         {until && <span>Next eligible for review after {until.toLocaleString()}</span>}
         {verdict.label === 'Co-signed' && t.result?.approval?.validUntil ? <span>Approved until {new Date(t.result.approval.validUntil * 1000).toLocaleString()}</span> : null}
@@ -245,7 +308,7 @@ function TxRow({ t, s }: { t: any; s: any }) {
   );
 }
 
-function Activity({ s }: { s: any }) {
+function Activity({ s, reload }: { s: any; reload: () => Promise<void> }) {
   const queue = s.transactions.filter((t: any) => t.status === 'queued').sort((a: any, b: any) => a.nonce - b.nonce);
   const past = s.transactions.filter((t: any) => t.status !== 'queued').slice(0, 10);
   return (
@@ -261,7 +324,7 @@ function Activity({ s }: { s: any }) {
           </div>
         )}
         {queue.length ? (
-          <ul class="divide-y divide-line">{queue.map((t: any) => <TxRow key={t.safe_tx_hash} t={t} s={s} />)}</ul>
+          <ul class="divide-y divide-line">{queue.map((t: any) => <TxRow key={t.safe_tx_hash} t={t} s={s} reload={reload} />)}</ul>
         ) : (
           <Empty icon="queue" title="Nothing is waiting to be signed">Propose a transaction in Safe. It appears after the next check.</Empty>
         )}
@@ -269,7 +332,7 @@ function Activity({ s }: { s: any }) {
       {past.length > 0 && (
         <Card>
           <CardHeader title="Recent" />
-          <ul class="divide-y divide-line">{past.map((t: any) => <TxRow key={t.safe_tx_hash} t={t} s={s} />)}</ul>
+          <ul class="divide-y divide-line">{past.map((t: any) => <TxRow key={t.safe_tx_hash} t={t} s={s} reload={reload} />)}</ul>
         </Card>
       )}
     </>
@@ -438,6 +501,7 @@ function Rules({ s, reload }: { s: any; reload: () => Promise<void> }) {
 /** Safe's Transaction Builder, opened on this Safe. */
 const builderUrl = (s: any) =>
   `https://app.safe.global/apps/open?safe=${SAFE_PREFIX[s.chainId]}:${getAddress(s.address)}&appUrl=${encodeURIComponent('https://apps-portal.safe.global/tx-builder')}`;
+const RECOVERY_GUIDE_URL = 'https://github.com/LIT-Protocol/Cosigner/blob/main/EMERGENCY_RECOVERY.md';
 
 function Shot({ file, alt }: { file: string; alt: string }) {
   return <img src={`/guide/${file}.png`} alt={alt} width={1908} height={840} loading="lazy" class="w-full rounded-lg border border-line" />;
@@ -497,6 +561,18 @@ function SafeGuide({ s, kind, query = '', title, before, done, check, checking, 
             {plan && <span class="inline-flex items-center gap-1.5 text-[13px] text-good"><Icon name="check" />Saved as <span class="font-mono">{name}</span></span>}
           </div>
           <ErrorText>{error}</ErrorText>
+          {kind === 'exit' && (
+            <p class="text-[12.5px] text-muted">
+              You never need this dashboard to exit. See the{' '}
+              <a class="font-medium text-accent hover:underline" href={RECOVERY_GUIDE_URL} target="_blank" rel="noopener">standalone emergency recovery guide</a>{' '}
+              for raw calldata and offline CLI instructions.
+            </p>
+          )}
+          {plan?.preflight && (plan.preflight.status === 'unavailable' || plan.preflight.status === 'failed') && (
+            <Callout tone={plan.preflight.status === 'failed' ? 'bad' : 'warn'}>
+              Pre-flight simulation {plan.preflight.status}: {plan.preflight.reason} The file was still generated; verify the details in Safe before signing.
+            </Callout>
+          )}
           {plan && (
             <div class="flex flex-col gap-2 rounded-lg bg-raised px-4 py-3 text-[13px]">
               <div class="text-muted">What the file tells your Safe to do, once your owners sign it. You do not do these by hand.</div>
@@ -547,7 +623,9 @@ function SafeGuide({ s, kind, query = '', title, before, done, check, checking, 
           {needsApproval ? (
             <p class={p}>Safe’s “fully signed” message counts owner signatures. This change also needs co-signer approval. Choose <strong>Execute later</strong> and open <a class="underline" href={`#/safe/${s.id}/activity`}>Activity</a>. Click <strong>Check now</strong> or let Cosigner check in the background. Once you see <strong>Co-signed</strong>, reopen the transaction in Safe.</p>
           ) : (
-            <p class={p}>{kind === 'exit' ? 'Starting the exit needs no co-signer approval. The timer starts only when the transaction executes.' : kind === 'remove' ? 'The exit delay has passed. Removing the guard needs no co-signer approval.' : 'The guard takes effect after installation. You can execute this setup without waiting for Cosigner.'}</p>
+            <>
+              <p class={p}>{kind === 'exit' ? `Starting the exit needs no co-signer approval. Keep this as a single standalone call (do not combine it with other transactions) and leave Safe’s advanced parameters unchanged (safeTxGas = 0, gasPrice = 0). If a held or refused transaction is queued at your Safe’s current nonce (#${s.nonce ?? 0}), edit the nonce in Safe to #${s.nonce ?? 0} so the exit replaces it instead of waiting behind it. The timer starts only when the transaction executes.` : kind === 'remove' ? `The exit delay has passed. Removing the guard needs no co-signer approval. Execute at your Safe’s current nonce (#${s.nonce ?? 0}) promptly — once the delay expires, any previously fully-signed queued transaction (including a queued cancel-exit) becomes executable unless replaced.` : 'The guard takes effect after installation. You can execute this setup without waiting for Cosigner.'}</p>
+            </>
           )}
           <p class={p}>Once enough owners have signed, Safe may show a gas screen. Give the estimate a moment to load. If the details and fee look right and there’s no failure warning, click <strong>Execute</strong> and confirm in your wallet if prompted.</p>
           <p class={p}>If Safe still says “Cannot estimate” or warns the transaction will fail, choose <strong>Execute later</strong>. Reopen it from the queue and check the warning before trying again. Don’t override the gas limit.</p>
@@ -676,7 +754,23 @@ function Enforcement({ s, reload, check, checking, checkError }: { s: any; reloa
         ),
       },
     },
-    'cancel-exit': { title: 'Cancel the exit', done: 'Once it executes, the exit is cancelled and enforcement carries on.' },
+    'cancel-exit': {
+      title: 'Cancel the exit',
+      done: 'Once it executes, the exit is cancelled and enforcement carries on.',
+      before: g?.disableAt
+        ? {
+            title: `Execute before ${new Date(g.disableAt * 1000).toLocaleString()}`,
+            body: (
+              <Callout tone="warn">
+                Only execute this cancellation before the exit delay ends on{' '}
+                <strong>{new Date(g.disableAt * 1000).toLocaleString()}</strong>. On-chain, <code>cancelDisable()</code> still
+                succeeds after expiry and would silently re-enable enforcement without co-signer approval. If you decide to finish
+                exiting instead, cancel or replace any queued cancel-exit transaction in Safe.
+              </Callout>
+            ),
+          }
+        : undefined,
+    },
     policy: { title: 'Approve the rule change', done: 'Once it executes, the new rules are the ones enforced.' },
     remove: {
       title: 'Remove the guard',
@@ -754,16 +848,21 @@ function Enforcement({ s, reload, check, checking, checkError }: { s: any; reloa
       </>
     );
   }
-  if (mode === 'exited' && installed) {
+  if ((mode === 'exited' || (installed && (!g?.cosigner || g.cosigner.toLowerCase() === '0x0000000000000000000000000000000000000000'))) && installed) {
+    const unconfigured = !g?.cosigner || g.cosigner.toLowerCase() === '0x0000000000000000000000000000000000000000';
     return (
       <>
         <Card>
           <div class="flex flex-col items-start gap-4 p-5">
             <div>
-              <h2 class="text-[15px] font-semibold tracking-tight">The exit delay has passed</h2>
-              <p class="text-muted">The guard no longer blocks anything. One more transaction takes it off your Safe.</p>
+              <h2 class="text-[15px] font-semibold tracking-tight">{unconfigured ? 'The guard is installed but not configured' : 'The exit delay has passed'}</h2>
+              <p class="text-muted">
+                {unconfigured
+                  ? 'Cosigner’s guard is in your Safe’s guard slot without an active co-signer configuration. It is not blocking transactions. Remove it to clear the guard slot before re-enabling or stopping monitoring.'
+                  : 'The guard no longer blocks anything. One more transaction takes it off your Safe.'}
+              </p>
             </div>
-            <UninstallSteps at={3} g={g} />
+            {!unconfigured && <UninstallSteps at={3} g={g} />}
             {open('remove', 'Remove the guard', 'primary')}
           </div>
         </Card>
@@ -799,9 +898,72 @@ function Enforcement({ s, reload, check, checking, checkError }: { s: any; reloa
       </>
     );
   }
+  if (s.compatibility?.legacyGuardInstalled) {
+    const icfg = g?.installedConfig;
+    const nowSec = s.blockTimestamp ?? Date.now() / 1000;
+    const legacyConfigured = !!icfg?.cosigner && icfg.cosigner.toLowerCase() !== '0x0000000000000000000000000000000000000000';
+    const legacyExiting = legacyConfigured && icfg.disableAt > 0 && nowSec < icfg.disableAt;
+    const legacyEnforcing = legacyConfigured && (icfg.disableAt === 0 || nowSec < icfg.disableAt);
+    return (
+      <>
+        <Card>
+          <div class="flex flex-col gap-4 p-5">
+            <div class="flex items-start gap-3">
+              <span class="grid size-9 shrink-0 place-items-center rounded-full bg-warn/14 text-warn"><Icon name={legacyExiting ? 'clock' : 'alert'} class="size-5" /></span>
+              <div class="flex flex-col gap-2">
+                <h2 class="text-[15px] font-semibold tracking-tight">Earlier Cosigner guard installed ({s.compatibility.installedGuardLabel ?? short(s.compatibility.otherGuard)})</h2>
+                <p class="text-[13.5px] text-muted">
+                  {legacyExiting
+                    ? `Exit is in progress and finishes on ${new Date(icfg.disableAt * 1000).toLocaleString()}. Once it passes, remove the old guard before enabling the current one.`
+                    : legacyEnforcing
+                      ? 'Start the co-signer-free exit on this earlier guard, wait for its exit delay, and remove it before enabling the current guard.'
+                      : 'The earlier Cosigner guard is no longer blocking transactions. Remove it now before enabling the current guard or stopping monitoring.'}
+                </p>
+                <p class="text-[13px] text-muted">
+                  Installed guard: <Address value={s.compatibility.otherGuard} full href={`${s.explorer}/address/${s.compatibility.otherGuard}`} />
+                </p>
+              </div>
+            </div>
+            {legacyExiting && <UninstallSteps at={2} g={icfg} />}
+            {!legacyExiting && (
+              <div class="flex flex-wrap items-center gap-3">
+                {legacyEnforcing ? open('exit', 'Uninstall earlier guard', 'primary') : open('remove', 'Remove earlier guard', 'primary')}
+              </div>
+            )}
+          </div>
+        </Card>
+        {active}
+      </>
+    );
+  }
+  if (s.compatibility && !s.compatibility.ok) {
+    return (
+      <Card>
+        <div class="flex flex-col gap-4 p-5">
+          <div class="flex items-start gap-3">
+            <span class="grid size-9 shrink-0 place-items-center rounded-full bg-warn/14 text-warn"><Icon name="alert" class="size-5" /></span>
+            <div class="flex flex-col gap-2">
+              <h2 class="text-[15px] font-semibold tracking-tight">Enforcement cannot be enabled on this Safe yet</h2>
+              {s.compatibility.blockers.map((msg: string) => (
+                <p class="text-[13.5px] text-muted">{msg}</p>
+              ))}
+              {s.compatibility.otherGuard && (
+                <p class="text-[13px] text-muted">
+                  Installed guard: <Address value={s.compatibility.otherGuard} full href={`${s.explorer}/address/${s.compatibility.otherGuard}`} />
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      </Card>
+    );
+  }
   return (
     <>
-      {s.signatures === 'open' && <Callout>While enforcement is on, this Safe cannot sign messages off-chain: CoW Swap orders, gasless permits, Snapshot votes and signing in to apps as the Safe. On-chain transactions are unaffected.</Callout>}
+      {s.compatibility?.warnings?.map((msg: string) => (
+        <Callout key={msg}>{msg}</Callout>
+      ))}
+      {s.signatures === 'open' && <Callout>While enforcement is on, this Safe cannot sign messages off-chain: CoW Swap orders, gasless permits, Snapshot votes, signing in to apps as the Safe, or signing via EIP-1271 as an owner of another Safe (use on-chain approveHash instead). On-chain transactions are unaffected.</Callout>}
       {s.signatures === 'unknown' && <Callout>This Safe uses a fallback handler we do not recognise, so we cannot stop it signing messages off-chain. A signed token permit would not pass the guard.</Callout>}
       {s.modules?.length > 0 && <Callout>This Safe has {s.modules.length} module{s.modules.length > 1 ? 's' : ''} enabled. Enabled modules can move funds without passing Cosigner’s transaction guard. Review them first.</Callout>}
       <SafeGuide
@@ -858,16 +1020,24 @@ function Settings({ s, reload }: { s: any; reload: () => Promise<void> }) {
     await api(`/api/safes/${s.id}/test-alert`, { method: 'POST', body: {} });
     return 'Sent. Check the channel.';
   });
+  const queuedInstalls: number[] = Array.isArray(s.queuedGuardInstallNonces) ? s.queuedGuardInstallNonces : [];
   const remove = async () => {
     setError('');
     try {
-      await api(`/api/safes/${s.id}`, { method: 'DELETE' });
+      await api(`/api/safes/${s.id}${queuedInstalls.length ? '?ackQueued=1' : ''}`, { method: 'DELETE' });
       location.hash = '#/';
     } catch (e: any) {
       setError(e.message);
       setConfirming(false);
     }
   };
+
+  const guardStillInstalled =
+    !!s.installedCosignerGuard ||
+    (!!s.guardState?.installed &&
+      ((!!s.guard && s.guardState.installed.toLowerCase() === s.guard.toLowerCase()) ||
+        s.guardState.installed.toLowerCase() === RELAY_LEGACY_GUARD));
+  const blockDelete = s.enforcing || guardStillInstalled;
 
   return (
     <>
@@ -885,16 +1055,26 @@ function Settings({ s, reload }: { s: any; reload: () => Promise<void> }) {
         </div>
       </Card>
       <Card class="border-bad/30">
-        <CardHeader title="Stop watching this Safe" hint={s.enforcing ? <>The guard is enforcing. If you stop watching, no approvals are issued and the Safe is stuck until your owners exit. <a class="underline" href={`#/safe/${s.id}/enforcement`}>Uninstall the guard</a> first.</> : 'Removes the Safe and its history from Lit Cosigner. Nothing changes on-chain.'} />
-        <div class="flex flex-wrap items-center gap-3 px-5 py-4">
-          {confirming ? (
-            <>
-              <Button variant="danger" onClick={remove}>{s.enforcing ? 'Stop anyway' : 'Yes, stop watching'}</Button>
-              <Button variant="ghost" onClick={() => setConfirming(false)}>Keep it</Button>
-            </>
-          ) : (
-            <Button variant="danger" onClick={() => setConfirming(true)}>Stop watching</Button>
+        <CardHeader title="Stop watching this Safe" hint={blockDelete ? <>A Cosigner guard is still installed on this Safe on-chain. Remove the guard from the Safe (and replace any previously signed cancel-exit transaction in Safe’s queue) before removing this Safe from Lit Cosigner.</> : 'Removes the Safe and its history from Lit Cosigner. Nothing changes on-chain.'} />
+        <div class="flex flex-col items-start gap-3 px-5 py-4">
+          {!blockDelete && queuedInstalls.length > 0 && (
+            <Callout tone="warn">
+              A queued Safe transaction (nonce {queuedInstalls.map((n) => `#${n}`).join(', ')}) installs or configures the Cosigner guard. Cancel or replace it in Safe first, or stopping monitoring now could leave your Safe enforcing without Cosigner watching it.
+            </Callout>
           )}
+          <div class="flex flex-wrap items-center gap-3">
+            {blockDelete ? (
+              <a href={`#/safe/${s.id}/enforcement`} class="inline-flex h-9 items-center gap-2 rounded-lg border border-line bg-surface px-3.5 text-sm font-medium text-fg hover:bg-raised">Uninstall the guard first</a>
+            ) : confirming ? (
+              <>
+                <Button variant="danger" onClick={remove}>{queuedInstalls.length ? 'Yes, stop watching anyway' : 'Yes, stop watching'}</Button>
+                <Button variant="ghost" onClick={() => setConfirming(false)}>Keep it</Button>
+              </>
+            ) : (
+              <Button variant="danger" onClick={() => setConfirming(true)}>Stop watching</Button>
+            )}
+            <ErrorText>{error}</ErrorText>
+          </div>
         </div>
       </Card>
     </>

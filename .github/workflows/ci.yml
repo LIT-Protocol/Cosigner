@@ -1,0 +1,83 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_USER: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: npm ci
+      - name: Build contracts and verify embedded artifacts
+        run: |
+          npm run build:contracts
+          git diff --exit-code src/generated/contracts.ts src/generated/preflight.ts
+      - name: Foundry unit, failure-mode and stateful invariant tests
+        run: npm run test:contracts
+      - name: Build action, verify frozen release digest, build web and typecheck
+        run: |
+          npm run build:action
+          node -e '
+            const fs = require("node:fs");
+            const cur = JSON.parse(fs.readFileSync("action/current.json", "utf8")).sha256;
+            const built = JSON.parse(fs.readFileSync("dist/action.template.json", "utf8")).sha256;
+            if (cur !== built) { console.error("Action digest mismatch:", { cur, built }); process.exit(1); }
+          '
+          npm run build
+          npm run typecheck
+      - name: TypeScript unit, safety, PostgreSQL migration, HTTP API and Anvil e2e tests
+        run: npm test
+
+  real-safe-forks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Real deployed Safe 1.3.0 / 1.4.1 / 1.5.0 & legacy v1–v3 guard fork tests (Ethereum, Base, Arbitrum)
+        env:
+          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL }}
+          BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+          ARB_RPC_URL: ${{ secrets.ARB_RPC_URL }}
+        run: |
+          # Pin each chain 10 blocks behind RPC head so load-balanced public RPC replicas always
+          # serve the block consistently (avoiding -32001 "block not found") while staying within
+          # non-archive full-node retention. Uses eth_blockNumber (real L2 height on Arbitrum/Base).
+          block_minus_10() {
+            curl -sf -X POST -H 'content-type: application/json' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$1" \
+              | python3 -c 'import json,sys; n=int(json.load(sys.stdin)["result"],16); print(max(1, n-10))'
+          }
+          export ETH_FORK_BLOCK="$(block_minus_10 "${ETH_RPC_URL:-https://ethereum-rpc.publicnode.com}")"
+          export BASE_FORK_BLOCK="$(block_minus_10 "${BASE_RPC_URL:-https://base-rpc.publicnode.com}")"
+          export ARB_FORK_BLOCK="$(block_minus_10 "${ARB_RPC_URL:-https://arb1.arbitrum.io/rpc}")"
+          echo "Fork blocks: ETH=$ETH_FORK_BLOCK BASE=$BASE_FORK_BLOCK ARB=$ARB_FORK_BLOCK"
+          cd contracts && forge test --match-path "test/fork/*" -vv

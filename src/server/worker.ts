@@ -14,6 +14,7 @@ import type { Db } from './db.js';
 import type { WatchHealth } from './watch-health.js';
 import { notify } from './notify.js';
 import { isEnforcing, type GuardState, type Onchain } from './onchain.js';
+import { sanitizeError } from './sanitize.js';
 
 export interface SafeRow {
   id: number;
@@ -95,11 +96,9 @@ export class Worker {
       await this.poll(safe);
       await this.db.query('update safes set polled_at = now(), poll_error = null where id = $1', [safe.id]);
     } catch (e) {
-      console.error(`poll ${safe.address} failed:`, (e as Error).message);
-      await this.db.query('update safes set polled_at = now(), poll_error = $2 where id = $1', [
-        safe.id,
-        (e as Error).message.slice(0, 500),
-      ]);
+      const clean = sanitizeError(e, 500);
+      console.error(`poll ${safe.address} failed:`, clean);
+      await this.db.query('update safes set polled_at = now(), poll_error = $2 where id = $1', [safe.id, clean]);
     } finally {
       this.busy.delete(safe.id);
     }
@@ -110,9 +109,13 @@ export class Worker {
     const state = await this.chainView.safeState(safe.chain_id, safe.address, guard);
     const nonce = state.nonce;
 
+    const nowSec = state.blockTimestamp ?? Math.floor(Date.now() / 1000);
+    const enforcing = isEnforcing(state.guard, guard, safe.cosigner, nowSec);
+
     // A policy saved under enforcement takes effect once the Safe has registered its hash.
     // Match the exact pending hash in SQL so a concurrently saved newer pending policy is not promoted by mistake.
-    if (safe.pending_policy && state.guard && state.guard.policyHash.toLowerCase() === safe.pending_policy_hash) {
+    const onchainPolicyHash = state.guard?.policyHash?.toLowerCase() ?? null;
+    if (enforcing && safe.pending_policy && onchainPolicyHash && onchainPolicyHash === safe.pending_policy_hash) {
       const updated = await this.db.query(
         `update safes set policy = $2, policy_hash = $3, pending_policy = null, pending_policy_hash = null
          where id = $1 and pending_policy_hash = $3`,
@@ -121,9 +124,46 @@ export class Worker {
       if (updated.rowCount === 1) {
         safe = { ...safe, policy: safe.pending_policy, policy_hash: safe.pending_policy_hash!, pending_policy: null, pending_policy_hash: null };
       }
+    } else if (
+      enforcing &&
+      onchainPolicyHash &&
+      !/^0x0{64}$/.test(onchainPolicyHash) &&
+      onchainPolicyHash !== safe.policy_hash.toLowerCase()
+    ) {
+      // Only while actively enforcing: recover an earlier archived policy document if an owner
+      // edited rules while an install or setPolicyHash transaction was waiting in Safe's queue.
+      // Condition on the observed policy_hash and preserve the newer draft as pending_policy so
+      // no user edit is silently lost.
+      const archived = await this.db.query<{ policy: Policy }>(
+        'select policy from policy_versions where chain_id = $1 and address = $2 and policy_hash = $3',
+        [safe.chain_id, safe.address, onchainPolicyHash],
+      ).catch(() => ({ rows: [] as { policy: Policy }[] }));
+      if (archived.rows[0]) {
+        const res = await this.db.query(
+          `update safes
+           set policy = $2,
+               policy_hash = $3,
+               pending_policy = coalesce(pending_policy, policy),
+               pending_policy_hash = coalesce(pending_policy_hash, policy_hash)
+           where id = $1 and policy_hash = $4`,
+          [safe.id, archived.rows[0].policy, onchainPolicyHash, safe.policy_hash],
+        );
+        if (res.rowCount === 1) {
+          const prevPolicy = safe.policy;
+          const prevHash = safe.policy_hash;
+          safe = {
+            ...safe,
+            policy: archived.rows[0].policy,
+            policy_hash: onchainPolicyHash as Hex,
+            pending_policy: safe.pending_policy ?? prevPolicy,
+            pending_policy_hash: safe.pending_policy_hash ?? prevHash,
+          };
+          console.log(`${safe.address}: recovered archived policy ${onchainPolicyHash} matching on-chain guard`);
+        }
+      }
     }
-    // Threshold, version and modules come from the chain, so they are right for a Safe the Safe
-    // Transaction Service has not indexed yet and stay right when the owners change them.
+    // Threshold, version, singleton, proxy hash, contract owners and modules come from the chain,
+    // so they are right before Safe Transaction Service indexes the Safe and stay right on changes.
     await this.db.query(
       `update safes set owners = $2, guard_state = $3, nonce = $4, info = coalesce(info, '{}'::jsonb) || $5::jsonb where id = $1`,
       [
@@ -131,10 +171,19 @@ export class Worker {
         state.owners,
         state.guard ? JSON.stringify(state.guard) : null,
         nonce,
-        JSON.stringify({ threshold: state.threshold, modules: state.modules, fallbackHandler: state.fallbackHandler, ...(state.version ? { version: state.version } : {}) }),
+        JSON.stringify({
+          threshold: state.threshold,
+          modules: state.modules,
+          fallbackHandler: state.fallbackHandler,
+          ...(state.singleton ? { singleton: state.singleton } : {}),
+          ...(state.proxyCodeHash ? { proxyCodeHash: state.proxyCodeHash } : {}),
+          ...(state.contractOwners ? { contractOwners: state.contractOwners } : {}),
+          ...(state.unknownOwnerCodes ? { unknownOwnerCodes: state.unknownOwnerCodes } : {}),
+          blockTimestamp: nowSec,
+          ...(state.version ? { version: state.version } : {}),
+        }),
       ],
     );
-    const enforcing = isEnforcing(state.guard, guard, safe.cosigner);
     // If the guard's generation changed on-chain, any cached approval signatures from the prior
     // epoch are void and must be re-evaluated.
     if (
@@ -216,6 +265,53 @@ export class Worker {
     }
 
     const front = queued.filter((t) => t.nonce === nonce && live.has(t.safe_tx_hash));
+    // Reconcile front-of-queue `sign` transactions against actual on-chain guard state:
+    // 1) If someone relayed the approval manually (e.g. from the wallet fallback button or without a
+    //    server relayer), mark it confirmed on-chain so the dashboard flips to Co-signed.
+    // 2) If a previously relayed, NOT-yet-expired approval disappeared on-chain (generation bump
+    //    during a crash, chain reorg), clear it so it is re-evaluated immediately. Leave ordinary
+    //    expirations untouched so isDue() still enforces the confirmations >= threshold - 1 gate.
+    if (enforcing && guard && typeof this.chainView.isApprovedOnchain === 'function') {
+      for (const t of front) {
+        if (t.decision !== 'sign') continue;
+        const validUntil = t.result?.approval?.validUntil;
+        const expectedLive = validUntil === undefined || validUntil > nowSec;
+        if (!t.approval_tx) {
+          // Require on-chain approvedUntil >= validUntil (when expiring) so a still-live *older*
+          // approval cannot falsely mark a freshly renewed approval as already relayed.
+          const minUntil = validUntil !== undefined ? Math.max(validUntil, nowSec) : nowSec;
+          const onchainOk = await this.chainView
+            .isApprovedOnchain(safe.chain_id, guard, safe.address, t.safe_tx_hash, minUntil)
+            .catch(() => false);
+          if (onchainOk) {
+            await this.db.query(
+              `update transactions set approval_tx = 'already', approval_error = null where id = $1 and approval_tx is null`,
+              [t.id],
+            );
+            t.approval_tx = 'already';
+            t.approval_error = null;
+          }
+          continue;
+        }
+        if (!expectedLive) continue;
+        const stillApproved = await this.chainView
+          .isApprovedOnchain(safe.chain_id, guard, safe.address, t.safe_tx_hash, nowSec)
+          .catch(() => true);
+        if (!stillApproved) {
+          await this.db.query(
+            `update transactions
+             set evaluated_at = null, approval_tx = null, approval_error = null,
+                 result = case when result is not null then result - 'approval' else null end
+             where id = $1`,
+            [t.id],
+          );
+          t.evaluated_at = null;
+          t.approval_tx = null;
+          t.approval_error = null;
+          if (t.result) t.result = { ...t.result, approval: null };
+        }
+      }
+    }
     const due = front.filter((t) => this.isDue(t, safe, enforcing, state.threshold));
     if (due.length) {
       const history = await this.windowHistory(safe, nonce);
@@ -228,16 +324,18 @@ export class Worker {
         `select * from transactions where safe_id = $1 and status = 'queued' and nonce = $2 and decision = 'sign' and approval_tx is null`,
         [safe.id, nonce],
       );
+      const relayNow = Math.max(Math.floor(Date.now() / 1000), nowSec);
       for (const t of rows) {
         const approval = t.result?.approval;
-        if (!live.has(t.safe_tx_hash) || !approval || (approval.validUntil !== undefined && approval.validUntil <= Math.floor(Date.now() / 1000))) continue;
+        if (!live.has(t.safe_tx_hash) || !approval || (approval.validUntil !== undefined && approval.validUntil <= relayNow)) continue;
         try {
           const tx = await this.chainView.relayApproval(safe.chain_id, guard, safe.address, t.safe_tx_hash, approval.validUntil, approval.signature);
           await this.db.query('update transactions set approval_tx = $2, approval_error = null where id = $1', [t.id, tx]);
           console.log(`${safe.address} nonce ${t.nonce}: approval relayed (${tx})`);
         } catch (e) {
-          await this.db.query('update transactions set approval_error = $2 where id = $1', [t.id, (e as Error).message.slice(0, 500)]);
-          console.error(`relay for ${safe.address} nonce ${t.nonce} failed:`, (e as Error).message);
+          const clean = sanitizeError(e, 500);
+          await this.db.query('update transactions set approval_error = $2 where id = $1', [t.id, clean]);
+          console.error(`relay for ${safe.address} nonce ${t.nonce} failed:`, clean);
         }
       }
     }
@@ -246,7 +344,7 @@ export class Worker {
 
   }
 
-  private async windowHistory(safe: SafeRow, nonce: number): Promise<NonNullable<ActionParams['history']>> {
+  async windowHistory(safe: SafeRow, nonce: number): Promise<NonNullable<ActionParams['history']>> {
     if (!safe.policy.rules.outflowLimit) return [];
     const windowHours = safe.policy.rules.outflowLimit.windowHours;
     // Match collectFacts' block-based window so slower block times (e.g. Arbitrum) never miss a tx.
@@ -271,9 +369,16 @@ export class Worker {
     if (t.decision === 'sign') {
       // Judged while only watching, so no approval was issued: ask again now that one is needed.
       if (enforcing && !t.result?.approval?.signature) return true;
-      // Recover automatically if a cached signature failed on-chain because the guard epoch moved
-      // or the approval expired before it could be relayed.
-      if (enforcing && !t.approval_tx && t.approval_error && /BadSignature|ApprovalExpired/i.test(t.approval_error)) {
+      // Recover automatically if a cached signature failed on-chain because the guard epoch moved,
+      // the approval expired before it could be relayed, or the relay tx reverted on-chain.
+      if (
+        enforcing &&
+        !t.approval_tx &&
+        t.approval_error &&
+        /BadSignature|ApprovalExpired|NotEnforcing|NotSetUp|0x5cd5d233|0x955b334a|0x31041039|0x3c3b8c35|reverted/i.test(
+          t.approval_error,
+        )
+      ) {
         return age > MINUTE;
       }
       // An approval lapses. It is renewed, at the relayer's expense, only for a transaction that
@@ -347,12 +452,13 @@ export class Worker {
         await this.db.query('update transactions set notified = $2 where id = $1', [t.id, decision]);
       }
     } catch (e) {
+      const clean = sanitizeError(e, 500);
       await this.db.query('update transactions set evaluated_at = now(), eval_error = $2, policy_hash = $3 where id = $1', [
         t.id,
-        (e as Error).message.slice(0, 500),
+        clean,
         safe.policy_hash,
       ]);
-      console.error(`evaluate ${safe.address} nonce ${t.nonce} failed:`, (e as Error).message);
+      console.error(`evaluate ${safe.address} nonce ${t.nonce} failed:`, clean);
     }
   }
 }

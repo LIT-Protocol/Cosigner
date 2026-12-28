@@ -8,7 +8,8 @@
     "build": "npm run build:web",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test \"test/**/*.test.ts\"",
-    "test:contracts": "cd contracts && forge test",
+    "test:contracts": "cd contracts && forge test --no-match-path \"test/fork/*\"",
+    "test:contracts:fork": "cd contracts && forge test --match-path \"test/fork/*\" -vv",
     "dev": "npm run build && tsx --env-file=.env src/server/index.ts",
     "start": "tsx src/server/index.ts",
     "check": "tsx --env-file=.env scripts/check.ts",
@@ -17,6 +18,7 @@
     "build:web": "tsx scripts/build-web.ts",
     "release:action": "tsx scripts/release-action.ts",
     "live-enforce": "tsx --env-file=.env scripts/live-enforce.ts",
+    "emergency-exit": "tsx scripts/emergency-exit.ts",
     "test:browser": "npm run build && node --env-file-if-exists=.env test/browser/run.mjs",
     "test:browser:live": "node --env-file-if-exists=.env --import tsx test/browser/live.mjs"
   },
