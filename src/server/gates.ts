@@ -4,6 +4,7 @@
 import { encodeAbiParameters, getContractAddress, keccak256, stringToHex } from 'viem';
 import { SIGNATURE_GATE_BYTECODE } from '../generated/contracts.js';
 import type { Address, Hex } from '../policy/types.js';
+import { KNOWN_GUARD_ADDRESSES } from './onchain.js';
 
 /** The CREATE2 factory every deployment goes through. */
 export const FACTORY = '0x4e59b44847b379578588920ca78fbf26c0b4956c' as Address;
@@ -49,4 +50,27 @@ export function signatureState(guard: Address, handler: string | null | undefine
     if (h === gateAddress(guard, inner)) return { kind: 'blocked', restore: inner };
   }
   return { kind: 'unknown' };
+}
+
+/**
+ * Checks whether `handler` is a SignatureGate belonging to `preferredGuard` or any known shipped
+ * CosignerGuard deployment (v1–v4), returning the stock handler to restore if so.
+ */
+export function findBlockedGate(
+  handler: string | null | undefined,
+  preferredGuard?: Address | null,
+): { guard: Address; restore: Address } | null {
+  const h = (handler ?? '').toLowerCase();
+  if (!h || /^0x0{40}$/.test(h)) return null;
+  const candidates: Address[] = [];
+  if (preferredGuard) candidates.push(preferredGuard.toLowerCase() as Address);
+  for (const g of KNOWN_GUARD_ADDRESSES) {
+    if (!candidates.includes(g)) candidates.push(g);
+  }
+  for (const g of candidates) {
+    for (const inner of STOCK_HANDLERS) {
+      if (h === gateAddress(g, inner)) return { guard: g, restore: inner };
+    }
+  }
+  return null;
 }

@@ -36,7 +36,8 @@ export type Mode = 'enforcing' | 'exiting' | 'exited' | 'watching';
 export function modeOf(s: any): Mode {
   if (s.enforcing) return s.guardState?.disableAt ? 'exiting' : 'enforcing';
   const g = s.guardState;
-  if (g?.disableAt && g.cosigner && g.cosigner.toLowerCase() !== ZERO && Date.now() / 1000 >= g.disableAt) return 'exited';
+  const nowSec = typeof s.blockTimestamp === 'number' ? s.blockTimestamp : Date.now() / 1000;
+  if (g?.disableAt && g.cosigner && g.cosigner.toLowerCase() !== ZERO && nowSec >= g.disableAt) return 'exited';
   return 'watching';
 }
 

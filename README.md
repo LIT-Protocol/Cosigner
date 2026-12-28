@@ -58,7 +58,9 @@ the co-signer.
    batch puts the original back.
 
 The dashboard only builds these transactions as Transaction Builder files. Owners can make the
-same calls from Safe directly if the service is unavailable.
+same calls from Safe directly if the service is unavailable — see
+[EMERGENCY_RECOVERY.md](EMERGENCY_RECOVERY.md) or run `npm run emergency-exit -- <chainId> <safeAddress>`
+to inspect on-chain guard status and generate recovery files using only a public RPC.
 
 ## The rules
 
