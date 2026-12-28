@@ -146,7 +146,7 @@ contract RealSafeForkTest is Test {
 
     function _baseRpc() internal view returns (string memory) {
         string memory v = vm.envOr("BASE_RPC_URL", string(""));
-        return bytes(v).length > 0 ? v : "https://mainnet.base.org";
+        return bytes(v).length > 0 ? v : "https://base-rpc.publicnode.com";
     }
 
     function _arbRpc() internal view returns (string memory) {

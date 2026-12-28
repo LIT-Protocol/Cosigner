@@ -67,4 +67,17 @@ jobs:
           ETH_RPC_URL: ${{ secrets.ETH_RPC_URL }}
           BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
           ARB_RPC_URL: ${{ secrets.ARB_RPC_URL }}
-        run: cd contracts && forge test --match-path "test/fork/*" -vv
+        run: |
+          # Pin each chain 10 blocks behind RPC head so load-balanced public RPC replicas always
+          # serve the block consistently (avoiding -32001 "block not found") while staying within
+          # non-archive full-node retention. Uses eth_blockNumber (real L2 height on Arbitrum/Base).
+          block_minus_10() {
+            curl -sf -X POST -H 'content-type: application/json' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$1" \
+              | python3 -c 'import json,sys; n=int(json.load(sys.stdin)["result"],16); print(max(1, n-10))'
+          }
+          export ETH_FORK_BLOCK="$(block_minus_10 "${ETH_RPC_URL:-https://ethereum-rpc.publicnode.com}")"
+          export BASE_FORK_BLOCK="$(block_minus_10 "${BASE_RPC_URL:-https://base-rpc.publicnode.com}")"
+          export ARB_FORK_BLOCK="$(block_minus_10 "${ARB_RPC_URL:-https://arb1.arbitrum.io/rpc}")"
+          echo "Fork blocks: ETH=$ETH_FORK_BLOCK BASE=$BASE_FORK_BLOCK ARB=$ARB_FORK_BLOCK"
+          cd contracts && forge test --match-path "test/fork/*" -vv
