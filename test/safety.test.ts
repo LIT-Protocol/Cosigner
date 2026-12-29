@@ -1298,6 +1298,7 @@ test(
         rpc: { alchemy: 'fakekey1234', infura: 'fakekey5678' },
         pollSeconds: 300,
         maxSafesPerOwner: 5,
+        maxSafesTotal: 1,
         scanDailyLimit: 300,
         leadsWebhook: null,
         watchHealth: new WatchHealth('', 300),
@@ -1458,10 +1459,106 @@ test(
 
       const delAck = await fetch(`${baseUrl}/api/safes/${safeId}?ackQueued=1`, { method: 'DELETE', headers: ownerHeaders });
       assert.equal(delAck.status, 200);
+
+      queuedPending = [];
+      installedGuard = zeroAddress;
+      const enroll = (address: string) => fetch(`${baseUrl}/api/safes`, {
+        method: 'POST', headers: ownerHeaders, body: JSON.stringify({ chainId: 1, address }),
+      });
+      const candidates = [safeAddr, ownerAddr];
+      const responses = await Promise.all(candidates.map(enroll));
+      assert.deepEqual(responses.map((r) => r.status).sort(), [200, 429]);
+      const existing = candidates[responses.findIndex((r) => r.ok)]!;
+      assert.equal((await enroll(existing)).status, 200, 're-enrollment still works at capacity');
+      assert.equal((await fetch(`${baseUrl}/api/admin/quota`, { headers: ownerHeaders })).status, 404);
+      const usage = await fetch(`${baseUrl}/api/admin/quota`, { headers: { authorization: 'Bearer test-admin-secret-token' } });
+      assert.equal((await usage.json()).enrolled, 1);
+
+      // Previously cached and incomplete reports must not mask a recovered provider.
+      let reads = 0;
+      mockChainView.client = () => ({
+        async readContract({ functionName }: { functionName: string }) {
+          if (functionName === 'getOwners') {
+            reads++;
+            return [ownerAddr];
+          }
+          if (functionName === 'getThreshold') return 1n;
+          if (functionName === 'nonce') return 0n;
+          if (functionName === 'VERSION') return '1.4.1';
+          if (functionName === 'getModulesPaginated') return [[], '0x0000000000000000000000000000000000000001'];
+          if (functionName === 'latestRoundData') return [0n, 3000_00000000n, 0n, 0n, 0n];
+          return 0n;
+        },
+        getStorageAt: async () => '0x0',
+        getBalance: async () => {
+          if (reads === 1) throw new Error('balance RPC timeout');
+          return 0n;
+        },
+      });
+      await db.query("insert into scans(chain_id, address, report) values (1, $1, '{}')", [safeAddr]);
+      const scan = async () => (await fetch(`${baseUrl}/api/scan?safe=${safeAddr}&chainId=1`)).json();
+      assert.deepEqual((await scan()).unavailable, ['ETH balance']);
+      assert.deepEqual((await scan()).unavailable, []);
+      assert.equal((await scan()).funds.usd, 0);
+      assert.equal(reads, 2, 'only the complete report was served from cache');
     } finally {
       if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
       await db.end();
       execFileSync('dropdb', [...pgCliArgs, '--force', dbName]);
+    }
+  },
+);
+
+test('failed alerts retry after a worker restart without re-evaluating or duplicating a delivered decision',
+  { skip: !pgReady && !process.env.CI }, async () => {
+    const name = `cosigner_alerts_${process.pid}_${Date.now()}`;
+    execFileSync('createdb', [...pgCliArgs, name]);
+    const db = connect(pgUrlFor(name));
+    const realFetch = globalThis.fetch;
+    try {
+      await migrate(db);
+      const address = owners[0]!.address.toLowerCase() as Address;
+      const policy = defaultPolicy(1, address);
+      const { rows } = await db.query<SafeRow>(
+        `insert into safes (chain_id, address, policy, policy_hash, cosigner, owners, guard, template_sha, webhook_url)
+         values (1, $1, $2, $3, $1, $4, $5, $6, $7) returning *`,
+        [address, policy, policyHash(policy), [address], PROD_GUARD, currentRelease(), 'https://hooks.slack.com/services/local/test/fixture'],
+      );
+      const safe = rows[0]!;
+      const tx: SafeTx = { to: zeroAddress, value: 1n, data: '0x', operation: 0, safeTxGas: 0n,
+        baseGas: 0n, gasPrice: 0n, gasToken: zeroAddress, refundReceiver: zeroAddress, nonce: 0n };
+      const hash = safeTxHash(1, address, tx);
+      let attempts = 0;
+      let evaluations = 0;
+      globalThis.fetch = async () => new Response('', { status: ++attempts === 1 ? 503 : 200 });
+      const worker = () => new Worker(db, {
+        pending: async () => [{ tx: txToJson(tx), safeTxHash: hash, confirmations: [], submissionDate: new Date() }],
+        priorPayment: async () => null,
+      } as any, {
+        run: async () => {
+          evaluations++;
+          return { safeTxHash: hash, verdict: { decision: 'hold', reasons: [{ level: 'hold', message: 'new recipient' }] } };
+        },
+      } as any, {
+        safeState: async () => ({ nonce: 0, threshold: 1, owners: [address], guard: null, modules: [] }),
+        windowStartNonce: async () => 0,
+      } as any, { publicOrigin: 'http://localhost', rpc: {}, recheckSeconds: 900 });
+      const status = async () => (await db.query('select notified, alert_failed from transactions')).rows[0];
+      await worker().pollSafe(safe);
+      assert.deepEqual(await status(), { notified: null, alert_failed: true });
+      await worker().pollSafe(safe);
+      assert.equal(attempts, 1, 'retry respects the delay');
+      await db.query("update transactions set alert_due_at = now() - interval '1 second'");
+      await Promise.all([worker().pollSafe(safe), worker().pollSafe(safe)]);
+      assert.deepEqual(await status(), { notified: 'hold', alert_failed: false });
+      await db.query("update transactions set evaluated_at = now() - interval '1 hour'");
+      await worker().pollSafe(safe);
+      assert.equal(evaluations, 2);
+      assert.equal(attempts, 2);
+    } finally {
+      globalThis.fetch = realFetch;
+      await db.end();
+      execFileSync('dropdb', [...pgCliArgs, '--force', name]);
     }
   },
 );

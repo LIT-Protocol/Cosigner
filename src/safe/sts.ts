@@ -33,7 +33,32 @@ export interface ProposedTx {
   origin: string | null;
 }
 
+export interface SafeQuota {
+  limit: number;
+  remaining: number;
+  resetsAt: number;
+}
+
 export class SafeService {
+  quota: SafeQuota | null = null;
+  onQuotaWarning?: (quota: SafeQuota) => void;
+  private warningLevel = 0;
+
+  private recordQuota(headers: Headers) {
+    const values = ['limit', 'remaining', 'reset'].map((key) => headers.get('x-ratelimit-' + key));
+    if (!values.every((value) => value !== null && /^\d+$/.test(value))) return;
+    const [limit, remaining, seconds] = values.map(Number) as [number, number, number];
+    if (!limit || remaining > limit) return;
+    const now = Date.now();
+    if (!this.quota || now >= this.quota.resetsAt || limit !== this.quota.limit) this.warningLevel = 0;
+    this.quota = { limit, remaining, resetsAt: now + seconds * 1000 };
+    const level = remaining === 0 ? 100 : remaining <= limit * 0.05 ? 95 : remaining <= limit * 0.2 ? 80 : 0;
+    if (level > this.warningLevel) {
+      this.warningLevel = level;
+      this.onQuotaWarning?.(this.quota);
+    }
+  }
+
   /** Requests made since start, to watch the monthly quota. */
   requests = 0;
   constructor(
@@ -42,12 +67,16 @@ export class SafeService {
   ) {}
 
   private async get(chainId: number, path: string): Promise<any> {
+    if (this.quota?.remaining === 0 && Date.now() < this.quota.resetsAt) {
+      throw new Error('Safe API monthly quota exhausted until ' + new Date(this.quota.resetsAt).toISOString());
+    }
     const url = `${this.base}/${chain(chainId).safeSlug}/api${path}`;
     this.requests++;
     const res = await fetch(url, {
       headers: this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
       signal: AbortSignal.timeout(20_000),
     });
+    this.recordQuota(res.headers);
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`Safe service ${res.status} for ${path}: ${(await res.text()).slice(0, 200)}`);
     return res.json();

@@ -6,6 +6,7 @@ import { collectFacts } from '../src/facts/collect.js';
 import { decodeEffects } from '../src/policy/decode.js';
 import { defaultPolicy } from '../src/policy/defaults.js';
 import type { Address, Hex, SafeTx } from '../src/policy/types.js';
+import { SafeService } from '../src/safe/sts.js';
 import { safeTxHash } from '../src/safe/hash.js';
 import { Auth } from '../src/server/auth.js';
 import { signatureState } from '../src/server/gates.js';
@@ -459,4 +460,56 @@ test('Worker skips relaying expired approvals and invalidates queued approvals o
   assert.equal(invalidated, 1);
   assert.equal(evaluated, 1);
   assert.equal(relayed, 1);
+});
+
+test('scan marks missing data unknown, keeps verified balances and avoids unsupported findings', async () => {
+  const unavailable = async () => { throw new Error('RPC timeout'); };
+  const client = {
+    async readContract({ functionName }: { functionName: string }) {
+      if (functionName === 'getOwners') return [STRANGER];
+      if (functionName === 'getThreshold') return 1n;
+      if (functionName === 'nonce') return 0n;
+      if (functionName === 'VERSION') return '1.4.1';
+      return unavailable();
+    },
+    getStorageAt: unavailable,
+    getBalance: async () => 2n * 10n ** 18n,
+  } as any;
+  const report = await scanSafe(client, 1, SAFE, GUARD, unavailable);
+  assert.ok(report);
+  assert.equal(report.setup.modules, null);
+  assert.equal(report.setup.guard, undefined);
+  assert.equal(report.setup.cosigner, null);
+  assert.equal(report.funds.usd, null);
+  assert.deepEqual(report.funds.items, [{ symbol: 'ETH', amount: '2', usd: null }]);
+  assert.deepEqual(report.findings, []);
+  for (const name of ['enabled modules', 'transaction guard', 'USDT balance', 'ETH price', 'transaction history']) {
+    assert.ok(report.unavailable.includes(name), name);
+  }
+});
+
+test('Safe quota warnings escalate once per window and exhausted requests wait for reset', async () => {
+  const realFetch = globalThis.fetch;
+  const service = new SafeService(undefined);
+  const warnings: number[] = [];
+  service.onQuotaWarning = (q) => warnings.push(q.remaining);
+  let remaining = 21;
+  globalThis.fetch = async () => Response.json({}, {
+    status: remaining ? 200 : 429,
+    headers: { 'x-ratelimit-limit': '100', 'x-ratelimit-remaining': String(remaining), 'x-ratelimit-reset': '3600' },
+  });
+  try {
+    for (remaining of [21, 20, 19, 5, 4]) await service.info(1, SAFE);
+    remaining = 0;
+    await assert.rejects(service.info(1, SAFE), /429/);
+    await assert.rejects(service.info(1, SAFE), /exhausted/);
+    assert.equal(service.requests, 6);
+    assert.deepEqual(warnings, [20, 5, 0]);
+    service.quota!.resetsAt = Date.now() - 1;
+    remaining = 20;
+    await service.info(1, SAFE);
+    assert.deepEqual(warnings, [20, 5, 0, 20]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
