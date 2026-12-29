@@ -56,6 +56,12 @@ const scanDailyLimit = posInt(env.SCAN_DAILY_LIMIT, 300, 0);
 const leadsWebhook = validWebhook(env.LEADS_WEBHOOK_URL) ? env.LEADS_WEBHOOK_URL : null;
 const opsWebhook = validWebhook(env.OPS_WEBHOOK_URL) ? env.OPS_WEBHOOK_URL : leadsWebhook;
 
+sts.onQuotaWarning = ({ limit, remaining, resetsAt }) => {
+  const message = `Cosigner Safe API quota is low. ${remaining} of ${limit} requests left until ${new Date(resetsAt).toISOString()}.`;
+  console.warn(message);
+  if (opsWebhook) void notify(opsWebhook, message);
+};
+
 const server = createCosignerServer({
   db,
   auth,
@@ -68,6 +74,7 @@ const server = createCosignerServer({
   rpc,
   pollSeconds,
   maxSafesPerOwner,
+  maxSafesTotal: posInt(env.MAX_SAFES_TOTAL, 4, 0),
   scanDailyLimit,
   leadsWebhook,
   watchHealth,

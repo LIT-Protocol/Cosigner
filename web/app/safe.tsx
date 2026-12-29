@@ -281,6 +281,9 @@ function TxRow({ t, s, reload }: { t: any; s: any; reload: () => Promise<void> }
           ))}
         </ul>
       )}
+      {t.alert_failed && s.webhookUrl && (
+        <ErrorText>Alert delivery failed. We’ll retry automatically. <a class="underline" href={`#/safe/${s.id}/settings`}>Check your webhook</a></ErrorText>
+      )}
       {t.eval_error && <ErrorText>Last check failed and will be retried: {t.eval_error}</ErrorText>}
       {t.approval_error && <ErrorText>Posting the approval on-chain failed and will be retried: {t.approval_error}</ErrorText>}
       {canSelfRelay && (

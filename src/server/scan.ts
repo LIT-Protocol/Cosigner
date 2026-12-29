@@ -67,21 +67,23 @@ export interface ScanReport {
   explorer: string;
   address: Address;
   scannedAt: string;
+  unavailable: string[];
   setup: {
     owners: number;
     threshold: number;
     version: string | null;
-    modules: Address[];
-    guard: Address | null;
+    modules: Address[] | null;
+    /** An absent field means the slot could not be read. Null means the slot is empty. */
+    guard?: Address | null;
     /** The guard is Lit Cosigner's. */
-    cosigner: boolean;
-    fallbackHandler: Address | null;
+    cosigner: boolean | null;
+    fallbackHandler?: Address | null;
     nonce: number;
   };
   funds: {
     /** Value of the assets below. Other tokens are not counted. */
-    usd: number;
-    items: { symbol: string; amount: string; usd: number }[];
+    usd: number | null;
+    items: { symbol: string; amount: string; usd: number | null }[];
   };
   /** Null when the Safe's history could not be read. */
   history: {
@@ -97,7 +99,7 @@ export interface ScanReport {
     authorityChanges: number;
     control: ControlChanges;
     /** Unlimited approvals granted in the scanned history that the chain says are still in force. */
-    unlimitedApprovals: number;
+    unlimitedApprovals: number | null;
     unlimitedSpenders: Address[];
     /** Addresses paid in ETH, WETH, USDC or USDT. */
     recipients: number;
@@ -135,13 +137,12 @@ export async function scanSafe(
   const c = chain(chainId);
   const read = <T>(p: Promise<T>) => p.catch(() => null);
   const balance = (token: Address) => read(client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [address] }));
-  const [owners, threshold, nonce, version, modules, guardWord, fallbackWord, cosignerEnforcing, native, usdc, usdt, weth, round] = await Promise.all([
+  const [owners, threshold, nonce, version, modulePage, guardWord, fallbackWord, cosignerEnforcing, native, usdc, usdt, weth, round] = await Promise.all([
     read(client.readContract({ address, abi: safeAbi, functionName: 'getOwners' })),
     read(client.readContract({ address, abi: safeAbi, functionName: 'getThreshold' })),
     read(client.readContract({ address, abi: safeAbi, functionName: 'nonce' })),
     read(client.readContract({ address, abi: safeAbi, functionName: 'VERSION' })),
-    read(client.readContract({ address, abi: safeAbi, functionName: 'getModulesPaginated', args: [SENTINEL, 50n] }).then((r) => r[0]))
-      .then((list) => list ?? read(client.readContract({ address, abi: oldModulesAbi, functionName: 'getModules' }))),
+    read(client.readContract({ address, abi: safeAbi, functionName: 'getModulesPaginated', args: [SENTINEL, 50n] })),
     read(client.getStorageAt({ address, slot: GUARD_SLOT as Hex })),
     read(client.getStorageAt({ address, slot: FALLBACK_SLOT })),
     cosignerGuard ? read(client.readContract({ address: cosignerGuard, abi: guardAbi, functionName: 'enforcing', args: [address] })) : Promise.resolve(null),
@@ -153,36 +154,54 @@ export async function scanSafe(
   ]);
   if (!owners?.length || !threshold || nonce === null) return null;
 
-  const ethUsd = round && round[1] > 0n ? Number(round[1]) / 1e8 : 0;
-  const priced = [
-    { symbol: c.nativeSymbol, token: null as Address | null, raw: native ?? 0n, decimals: 18, price: ethUsd },
-    { symbol: 'WETH', token: c.weth, raw: weth ?? 0n, decimals: 18, price: ethUsd },
-    { symbol: 'USDC', token: c.usdc, raw: usdc ?? 0n, decimals: 6, price: 1 },
-    { symbol: 'USDT', token: c.usdt, raw: usdt ?? 0n, decimals: 6, price: 1 },
-  ];
-  const items = priced
-    .filter((p) => p.raw > 0n)
-    .map((p) => {
-      const amount = Number(formatUnits(p.raw, p.decimals));
-      return { symbol: p.symbol, amount: amount.toLocaleString('en-US', { maximumFractionDigits: amount < 100 ? 4 : 0 }), usd: amount * p.price };
-    });
-  const usd = items.reduce((n, i) => n + i.usd, 0);
-  const priceOf = new Map<string, { decimals: number; price: number }>(priced.filter((p) => p.token).map((p) => [p.token!.toLowerCase(), p]));
+  const unavailable: string[] = [];
+  if (!version) unavailable.push('Safe version');
+  const modules = modulePage?.[0] ?? await read(client.readContract({ address, abi: oldModulesAbi, functionName: 'getModules' }));
+  if (!modules) unavailable.push('enabled modules');
+  if (modulePage && modulePage[1] !== SENTINEL) unavailable.push('modules beyond the first 50');
+  const guard = guardWord == null ? undefined : slotAddress(guardWord);
+  if (guard === undefined) unavailable.push('transaction guard');
+  if (fallbackWord == null) unavailable.push('fallback handler');
+  const isCosigner = !!guard && guard === cosignerGuard?.toLowerCase();
+  if (isCosigner && cosignerEnforcing === null) unavailable.push('Cosigner enforcement status');
 
-  const guard = slotAddress(guardWord ?? undefined);
+  const ethUsd = round && round[1] > 0n ? Number(round[1]) / 1e8 : null;
+  if (ethUsd === null) unavailable.push('ETH price');
+  const priced = [
+    { symbol: c.nativeSymbol, token: null, raw: native, decimals: 18, price: ethUsd },
+    { symbol: 'WETH', token: c.weth, raw: weth, decimals: 18, price: ethUsd },
+    { symbol: 'USDC', token: c.usdc, raw: usdc, decimals: 6, price: 1 },
+    { symbol: 'USDT', token: c.usdt, raw: usdt, decimals: 6, price: 1 },
+  ];
+  const items: ScanReport['funds']['items'] = [];
+  for (const asset of priced) {
+    if (asset.raw === null) {
+      unavailable.push(`${asset.symbol} balance`);
+    } else if (asset.raw > 0n) {
+      const units = Number(formatUnits(asset.raw, asset.decimals));
+      const amount = units.toLocaleString('en-US', { maximumFractionDigits: units < 100 ? 4 : 0 });
+      items.push({ symbol: asset.symbol, amount, usd: asset.price === null ? null : units * asset.price });
+    }
+  }
+  const usd = priced.some((asset) => asset.raw === null || asset.price === null)
+    ? null
+    : items.reduce((n, item) => n + item.usd!, 0);
+  const priceOf = new Map(priced.map((asset) => [asset.token?.toLowerCase(), asset]));
+
   const setup: ScanReport['setup'] = {
     owners: owners.length,
     threshold: Number(threshold),
     version,
-    modules: (modules ?? []).map((m) => m.toLowerCase() as Address),
+    modules: modules?.map((m) => m.toLowerCase() as Address) ?? null,
     guard,
-    cosigner: !!guard && !!cosignerGuard && guard.toLowerCase() === cosignerGuard.toLowerCase() && cosignerEnforcing === true,
-    fallbackHandler: slotAddress(fallbackWord ?? undefined),
+    cosigner: guard === undefined ? null : isCosigner && cosignerEnforcing,
+    fallbackHandler: fallbackWord == null ? undefined : slotAddress(fallbackWord),
     nonce: Number(nonce),
   };
 
   let history: ScanReport['history'] = null;
   const txs = await executed().catch(() => null);
+  if (!txs) unavailable.push('transaction history');
   if (txs) {
     const done = txs.filter((t) => t.isExecuted && t.isSuccessful !== false).sort((a, b) => Number(a.tx.nonce) - Number(b.tx.nonce));
     const seen = new Set<string>();
@@ -213,12 +232,12 @@ export async function scanSafe(
           control[CONTROL[e.action] ?? 'other']++;
         } else if (e.kind === 'erc20Approve') {
           if (e.amount >= UNLIMITED) approvals.add(`${e.token}|${e.spender}`);
-        } else if (e.kind === 'nativeTransfer') {
+        } else if (e.kind === 'nativeTransfer' && ethUsd !== null) {
           out += Number(formatUnits(e.amount, 18)) * ethUsd;
           paid.add(e.to);
         } else if (e.kind === 'erc20Transfer') {
           const p = priceOf.get(e.token);
-          if (!p) continue;
+          if (p?.price == null) continue;
           out += Number(formatUnits(e.amount, p.decimals)) * p.price;
           paid.add(e.to);
         }
@@ -236,7 +255,9 @@ export async function scanSafe(
     const allowances = await Promise.all(
       pairs.map(([token, spender]) => read(client.readContract({ address: token, abi: erc20Abi, functionName: 'allowance', args: [address, spender] }))),
     );
-    const live = pairs.filter((_, i) => (allowances[i] ?? 0n) >= STILL_UNLIMITED);
+    const partialAllowances = allowances.includes(null) || approvals.size > pairs.length;
+    if (partialAllowances) unavailable.push('some token allowances');
+    const live = pairs.filter((_, i) => allowances[i] != null && allowances[i] >= STILL_UNLIMITED);
 
     history = {
       scanned: done.length,
@@ -245,7 +266,7 @@ export async function scanSafe(
       to: done.at(-1)?.executionDate ?? null,
       delegatecallTargets: [...targets] as Address[],
       control,
-      unlimitedApprovals: live.length,
+      unlimitedApprovals: partialAllowances && !live.length ? null : live.length,
       unlimitedSpenders: [...new Set(live.map(([, spender]) => spender))],
       recipients: seen.size,
       largestDayUsd: Math.max(largestWindow(days), h.largestOutflowUsd),
@@ -259,6 +280,7 @@ export async function scanSafe(
     explorer: c.explorer,
     address,
     scannedAt: new Date().toISOString(),
+    unavailable,
     setup,
     funds: { usd, items },
     history,
@@ -310,16 +332,16 @@ const ORDER: Record<Finding['level'], number> = { high: 0, medium: 1, good: 2, i
  * What the report says about a Safe. A finding is listed only when it tells the reader something
  * about this Safe they could act on; a check that found nothing says nothing.
  */
-export function findings(setup: ScanReport['setup'], usd: number, history: ScanReport['history']): Finding[] {
+export function findings(setup: ScanReport['setup'], usd: number | null, history: ScanReport['history']): Finding[] {
   const out: Finding[] = [];
   const { threshold: m, owners: n } = setup;
   const v = versionOf(setup.version);
-  const atStake = usd >= 1 ? `the ${money(usd)} counted here, and every other token it holds` : 'everything it holds';
+  const atStake = usd !== null && usd >= 1 ? `the ${money(usd)} counted here, and every other token it holds` : 'everything it holds';
   const signers = m === n ? (n === 2 ? 'both owners' : `all ${n} owners`) : `${m} of its ${n} owners`;
 
   if (setup.cosigner) {
     out.push({ level: 'good', title: 'Lit Cosigner’s guard is installed', detail: 'Transactions from this Safe need the co-signer’s approval as well as the owners’ signatures.' });
-  } else {
+  } else if (setup.guard !== undefined && setup.cosigner !== null) {
     if (setup.guard) {
       out.push({ level: 'info', title: 'A transaction guard is installed', detail: `Transactions are checked by the contract at ${setup.guard}. This report cannot tell what it checks.` });
     }
@@ -354,7 +376,7 @@ export function findings(setup: ScanReport['setup'], usd: number, history: ScanR
     });
   }
 
-  if (setup.modules.length) {
+  if (setup.modules?.length) {
     const skipsGuard = !!v && (v[0] < 1 || (v[0] === 1 && v[1] < 5));
     out.push({
       level: 'high',
@@ -400,7 +422,7 @@ export function findings(setup: ScanReport['setup'], usd: number, history: ScanR
     // Payments are worth a line only when some could be priced, and a daily limit that fits them
     // would hold back some of what the Safe is known to hold.
     const day = history.largestDayUsd ?? history.largestOutflowUsd;
-    if (day >= 1 && history.recipients > 0 && !(usd >= 1 && day >= usd)) {
+    if (usd !== null && day >= 1 && history.recipients > 0 && !(usd >= 1 && day >= usd)) {
       out.push({
         level: 'info',
         title: `Most paid out in any 24 hours: ${money(day)}`,

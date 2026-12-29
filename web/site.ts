@@ -60,7 +60,8 @@ function roundUp(n: number): number {
 
 function headline(r: Report): string {
   const { threshold: m, owners: n } = r.setup;
-  const what = r.funds.usd >= 1 ? `at least ${usd(r.funds.usd)}` : 'everything in this Safe';
+  if (r.setup.cosigner === null || r.setup.guard === undefined) return `This Safe requires ${m} of ${n} owner signatures. Guard status unavailable.`;
+  const what = r.funds.usd !== null && r.funds.usd >= 1 ? `at least ${usd(r.funds.usd)}` : 'everything in this Safe';
   if (r.setup.cosigner) return 'This Safe is behind Lit Cosigner.';
   if (r.setup.guard) return `A guard checks this Safe’s transactions. ${m} of ${n} owners sign.`;
   if (m === 1) return `One signature on a bad transaction could move ${what}.`;
@@ -77,7 +78,10 @@ function renderReport(r: Report): HTMLElement {
   const busiest = h ? (h.largestDayUsd ?? h.largestOutflowUsd) : 0;
   const fits = busiest >= 1 ? roundUp(busiest) : null;
   // Only worth suggesting when the limit would hold back most of the Safe.
-  const limit = fits && fits < r.funds.usd / 2 ? fits : null;
+  const limit = !r.unavailable.length && r.funds.usd !== null && fits && fits < r.funds.usd / 2 ? fits : null;
+  const funds = r.funds.items.map((item) => `${item.amount} ${item.symbol}`).join(', ');
+  const value = r.funds.usd === null ? 'Unavailable' : r.funds.usd >= 1 ? usd(r.funds.usd) : '—';
+  const guard = s.guard === undefined ? 'Unknown' : s.cosigner ? 'Lit Cosigner' : s.guard ? short(s.guard) : 'None';
 
   const [major = 0, minor = 0] = (s.version?.match(/^(\d+)\.(\d+)/) ?? []).slice(1).map(Number);
   const tooOld = !!s.version && (major < 1 || (major === 1 && minor < 3));
@@ -87,7 +91,7 @@ function renderReport(r: Report): HTMLElement {
       ? 'A Safe holds one guard at a time, so Lit Cosigner would take the place of the guard installed now.'
       : null;
 
-  const fixes = s.cosigner
+  const fixes = s.cosigner !== false
     ? null
     : el(
         'section',
@@ -116,13 +120,16 @@ function renderReport(r: Report): HTMLElement {
       el('h3', {}, `Exposure report · ${r.chain}`),
       el('p', { class: 'mono small report-addr' }, el('a', { href: `${r.explorer}/address/${r.address}`, target: '_blank', rel: 'noopener' }, r.address)),
       el('p', { class: 'headline' }, headline(r)),
+      r.unavailable.length
+        ? el('p', { class: 'note', role: 'status' }, `Partial report. We couldn’t verify ${r.unavailable.join(', ')}. Try again shortly.`)
+        : null,
       el(
         'div',
         { class: 'facts' },
         el('div', {}, el('b', {}, `${s.threshold} of ${s.owners}`), el('span', {}, 'Signatures needed')),
-        el('div', {}, el('b', {}, r.funds.usd >= 1 ? usd(r.funds.usd) : '—'), el('span', {}, r.funds.items.length ? r.funds.items.map((i) => `${i.amount} ${i.symbol}`).join(', ') : 'No ETH, WETH, USDC or USDT')),
-        el('div', {}, el('b', { class: s.guard ? '' : 'bad' }, s.cosigner ? 'Lit Cosigner' : s.guard ? short(s.guard) : 'None'), el('span', {}, 'Transaction guard')),
-        el('div', {}, el('b', { class: s.modules.length ? 'bad' : '' }, String(s.modules.length)), el('span', {}, `Modules · Safe ${s.version ?? 'version unknown'}`)),
+        el('div', {}, el('b', {}, value), el('span', {}, funds || (r.funds.usd === null ? 'Total value' : 'No ETH, WETH, USDC or USDT'))),
+        el('div', {}, el('b', { class: s.guard === null ? 'bad' : '' }, guard), el('span', {}, 'Transaction guard')),
+        el('div', {}, el('b', { class: s.modules?.length ? 'bad' : '' }, s.modules ? String(s.modules.length) : 'Unknown'), el('span', {}, `Modules · Safe ${s.version ?? 'version unknown'}`)),
       ),
       r.alsoOn.length
         ? el('p', { class: 'small muted' }, 'This address is also a Safe on ', ...r.alsoOn.flatMap((c, i) => [i ? ', ' : '', el('a', { href: `/scan?safe=${r.address}&chainId=${c.id}` }, c.name)]), '.')
@@ -133,7 +140,6 @@ function renderReport(r: Report): HTMLElement {
       {},
       el('h3', {}, 'Findings'),
       ...r.findings.map((f) => el('div', { class: `finding ${f.level}` }, el('span', { class: `tag ${tag[f.level]![1]}` }, tag[f.level]![0]), el('b', {}, f.title), el('p', {}, f.detail))),
-      h ? null : el('p', { class: 'small muted' }, 'This Safe’s transaction history could not be read just now, so the findings cover its setup only.'),
     ),
     fixes,
     el(
@@ -178,10 +184,10 @@ async function runScan(box: HTMLElement, safe: string, chainId: string) {
       chain: r.chain,
       threshold: r.setup.threshold,
       owners: r.setup.owners,
-      guard: r.setup.cosigner ? 'cosigner' : r.setup.guard ? 'other' : 'none',
-      modules: r.setup.modules.length,
+      guard: r.setup.cosigner === null ? 'unknown' : r.setup.cosigner ? 'cosigner' : r.setup.guard ? 'other' : 'none',
+      modules: r.setup.modules?.length ?? 'unknown',
       high_findings: r.findings.filter((f) => f.level === 'high').length,
-      funds_band: band(r.funds.usd),
+      funds_band: r.funds.usd === null ? 'unknown' : band(r.funds.usd),
     });
     document.title = `${short(json.address)} on ${json.chain} | Safe exposure report`;
   } catch (e) {

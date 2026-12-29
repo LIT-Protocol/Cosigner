@@ -100,6 +100,10 @@ export class Worker {
       console.error(`poll ${safe.address} failed:`, clean);
       await this.db.query('update safes set polled_at = now(), poll_error = $2 where id = $1', [safe.id, clean]);
     } finally {
+      // Retry even when the queue provider is down or no verdict needs re-evaluation.
+      if (safe.webhook_url) {
+        await this.deliverAlerts(safe).catch((error) => console.error('Alert delivery failed:', sanitizeError(error)));
+      }
       this.busy.delete(safe.id);
     }
   }
@@ -417,6 +421,52 @@ export class Worker {
     return out;
   }
 
+  private async deliverAlerts(safe: SafeRow): Promise<void> {
+    // Claim one at a time. A crashed sender leaves a short lease, never a delivery receipt.
+    for (let count = 0; count < 10; count++) {
+      const { rows } = await this.db.query<{
+        id: number;
+        nonce: number;
+        result: ActionResult;
+        webhook_url: string;
+        evaluated_at: Date | null;
+        lease: string;
+      }>(
+        `update transactions t set alert_due_at = now() + interval '1 minute'
+         from safes s
+         where s.id = $1 and s.webhook_url is not null and t.id = (
+           select id from transactions where safe_id = $1 and alert_due_at <= now()
+           order by alert_due_at, id limit 1 for update skip locked
+         )
+         returning t.id, t.nonce, t.result, s.webhook_url, t.evaluated_at, t.alert_due_at::text as lease`,
+        [safe.id],
+      );
+      const item = rows[0];
+      if (!item) break;
+      const { verdict, enforcing } = item.result;
+      const labels = {
+        sign: enforcing ? 'Policy passed' : 'Would co-sign',
+        hold: 'Held',
+        refuse: enforcing ? 'Refused' : 'Would refuse',
+      };
+      const why = verdict.reasons.filter((r) => r.level === 'refuse' || r.level === 'hold').map((r) => `• ${r.message}`);
+      const delivered = await notify(item.webhook_url, [
+        `*${labels[verdict.decision]}*: ${safe.label ?? safe.address} (${chain(safe.chain_id).name}), transaction #${item.nonce}`,
+        ...why,
+        ...(item.evaluated_at ? [`Checked ${item.evaluated_at.toISOString()}`] : []),
+        `${this.cfg.publicOrigin}/app#/safe/${safe.id}`,
+      ].join('\n'));
+      await this.db.query(
+        `update transactions set notified = case when $3 then decision else notified end,
+                alert_failed = not $3, alert_due_at = case when $3 then null else now() + interval '1 minute' end
+         where id = $1 and alert_due_at = $2 and decision = $4`,
+        [item.id, item.lease, delivered, verdict.decision],
+      );
+      // One unavailable channel should not stall polls for the other Safes.
+      if (!delivered) break;
+    }
+  }
+
   private async evaluate(safe: SafeRow, t: TxRow, history: NonNullable<ActionParams['history']>, enforcing: boolean): Promise<void> {
     try {
       const result = await this.runner.run(
@@ -432,25 +482,21 @@ export class Worker {
       );
       if (result.safeTxHash.toLowerCase() !== t.safe_tx_hash) throw new Error('co-signer answered for a different transaction');
       const decision = result.verdict.decision;
+      const unsettled = decision === 'refuse' && result.verdict.reasons.every((r) => r.level !== 'refuse' || r.rule === 'facts');
+      const alert = !!safe.webhook_url && !unsettled && (decision !== 'sign' || t.notified !== null || enforcing);
+      // Queue the latest verdict atomically. Rechecking the same decision preserves any retry or lease.
       await this.db.query(
         `update transactions set decision = $2, result = $3, first_seen = coalesce(first_seen, $4), policy_hash = $5,
-                evaluated_at = now(), eval_error = null, approval_tx = null, approval_error = null where id = $1`,
-        [t.id, decision, JSON.stringify(result), result.firstSeen ? JSON.stringify(result.firstSeen) : null, safe.policy_hash],
+                evaluated_at = now(), eval_error = null, approval_tx = null, approval_error = null,
+                alert_due_at = case
+                  when not $6 or notified is not distinct from $2 then null
+                  when decision = $2 then coalesce(alert_due_at, now())
+                  else now() end,
+                alert_failed = alert_failed and $6 and decision is not distinct from $2 and notified is distinct from $2
+         where id = $1`,
+        [t.id, decision, JSON.stringify(result), result.firstSeen ? JSON.stringify(result.firstSeen) : null, safe.policy_hash, alert],
       );
       console.log(`${chain(safe.chain_id).name} ${safe.address} nonce ${t.nonce}: ${decision}`);
-
-      // A refusal only because history could not be established yet is retried within a minute and
-      // usually clears. It is not worth an alert.
-      const unsettled = decision === 'refuse' && result.verdict.reasons.every((r) => r.level !== 'refuse' || r.rule === 'facts');
-      if (safe.webhook_url && !unsettled && t.notified !== decision && (decision !== 'sign' || t.notified !== null || enforcing)) {
-        const word = decision === 'sign' ? (enforcing ? 'Policy passed, awaiting on-chain approval' : 'Would co-sign') : decision === 'hold' ? 'Held' : enforcing ? 'Refused' : 'Would refuse';
-        const why = result.verdict.reasons.filter((r) => r.level === 'refuse' || r.level === 'hold').map((r) => `• ${r.message}`);
-        await notify(
-          safe.webhook_url,
-          [`*${word}*: ${safe.label ?? safe.address} (${chain(safe.chain_id).name}), transaction #${t.nonce}`, ...why, `${this.cfg.publicOrigin}/app#/safe/${safe.id}`].join('\n'),
-        );
-        await this.db.query('update transactions set notified = $2 where id = $1', [t.id, decision]);
-      }
     } catch (e) {
       const clean = sanitizeError(e, 500);
       await this.db.query('update transactions set evaluated_at = now(), eval_error = $2, policy_hash = $3 where id = $1', [

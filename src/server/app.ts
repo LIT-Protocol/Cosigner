@@ -59,6 +59,7 @@ export interface AppDeps {
   rpc: RpcKeys;
   pollSeconds: number;
   maxSafesPerOwner: number;
+  maxSafesTotal: number;
   scanDailyLimit: number;
   leadsWebhook: string | null;
   watchHealth: WatchHealth;
@@ -100,7 +101,7 @@ const CSP =
   "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://us.i.posthog.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const txColumns = `id, safe_tx_hash, nonce, tx, proposed_at, confirmations, status, execution_tx, decision,
-  result, evaluated_at, eval_error, approval_tx, approval_error`;
+  result, evaluated_at, eval_error, approval_tx, approval_error, alert_failed`;
 const SCAN_CACHE_MINUTES = 60;
 const COSIGNER_CACHE_TTL_MS = 60_000;
 
@@ -362,12 +363,13 @@ export function createCosignerServer(deps: AppDeps): Server {
     if (asked && !CHAINS[asked]) throw new HttpError(400, 'unsupported chain');
 
     const chains = asked ? [asked] : await findSafe((id) => chainView.client(id), ref.address);
-    if (!chains.length) throw new HttpError(404, 'no Safe found at that address on Ethereum, Base or Arbitrum');
+    if (!chains.length) throw new HttpError(404, 'Could not verify a Safe on Ethereum, Base or Arbitrum. Check the address or try again shortly.');
     const chainId = chains[0]!;
     const alsoOn = chains.slice(1).map((id) => ({ id, name: chain(id).name }));
 
     const cached = await db.query<{ report: ScanReport }>(
-      `select report from scans where chain_id = $1 and address = $2 and created_at > now() - interval '${SCAN_CACHE_MINUTES} minutes'
+      `select report from scans where chain_id = $1 and address = $2 and report->'unavailable' = '[]'::jsonb
+         and created_at > now() - interval '${SCAN_CACHE_MINUTES} minutes'
        order by created_at desc limit 1`,
       [chainId, ref.address],
     );
@@ -382,10 +384,10 @@ export function createCosignerServer(deps: AppDeps): Server {
     const report = await scanSafe(chainView.client(chainId), chainId, ref.address, guards[chainId] ?? null, () =>
       sts.recentExecuted(chainId, ref.address, HISTORY_LIMIT),
     );
-    if (!report) throw new HttpError(404, `no Safe at that address on ${chain(chainId).name}`);
+    if (!report) throw new HttpError(404, `Could not verify owners, threshold and nonce on ${chain(chainId).name}. Check the Safe address or try again shortly.`);
     await db.query('insert into scans (chain_id, address, report) values ($1, $2, $3)', [chainId, ref.address, report]);
     const high = report.findings.filter((f) => f.level === 'high').length;
-    if (leadsWebhook && (report.funds.usd >= 100_000 || high > 0)) {
+    if (leadsWebhook && !report.unavailable.length && report.funds.usd !== null && (report.funds.usd >= 100_000 || high > 0)) {
       void notify(
         leadsWebhook,
         [
@@ -473,6 +475,11 @@ export function createCosignerServer(deps: AppDeps): Server {
 
     if (!who) throw new HttpError(401, 'sign in first');
 
+    if (method === 'GET' && path === '/api/admin/quota') {
+      if (who.kind !== 'admin') throw new HttpError(404, 'not found');
+      const { rows } = await db.query('select count(*)::int as total from safes');
+      return { enrolled: rows[0].total, capacity: deps.maxSafesTotal, quota: sts.quota };
+    }
     if (method === 'GET' && path === '/api/admin/leads') {
       if (who.kind !== 'admin') throw new HttpError(404, 'not found');
       return (await db.query('select * from leads order by id desc limit 500')).rows;
@@ -512,14 +519,27 @@ export function createCosignerServer(deps: AppDeps): Server {
       const guard = guards[chainId] ?? null;
       const state = await chainView.safeState(chainId, address, guard).catch(() => null);
       if (!state) throw new HttpError(404, `no Safe at that address on ${chain(chainId).name}`);
-      if (who.kind === 'owner') {
-        if (!state.owners.includes(who.address)) throw new HttpError(403, 'your wallet is not an owner of that Safe');
-        const existing = await db.query('select 1 from safes where chain_id = $1 and address = $2', [chainId, address]);
-        if (!existing.rowCount) {
-          const mine = await db.query('select count(*)::int as n from safes where created_by = $1', [who.address]);
-          if (mine.rows[0].n >= maxSafesPerOwner) throw new HttpError(403, `you can add up to ${maxSafesPerOwner} Safes for now`);
+      if (who.kind === 'owner' && !state.owners.includes(who.address)) {
+        throw new HttpError(403, 'your wallet is not an owner of that Safe');
+      }
+      const creator = who.kind === 'owner' ? who.address : null;
+      // Reject at capacity before spending Safe API or Lit requests. Check again under
+      // the enrollment lock after the network calls so concurrent users cannot overbook.
+      async function checkCapacity(client: Pick<Db, 'query'>) {
+        const { rows } = await client.query(
+          `select count(*)::int as total, count(*) filter (where created_by = $3)::int as mine,
+                  bool_or(chain_id = $1 and address = $2) as enrolled from safes`,
+          [chainId, address, creator],
+        );
+        if (rows[0].enrolled) return;
+        if (rows[0].total >= deps.maxSafesTotal) {
+          throw new HttpError(429, 'Watch is at capacity. Request access on the pricing page.');
+        }
+        if (creator && rows[0].mine >= maxSafesPerOwner) {
+          throw new HttpError(403, `you can add up to ${maxSafesPerOwner} Safes for now`);
         }
       }
+      await checkCapacity(db);
       const info = await sts.info(chainId, address).catch(() => null);
       const template = currentRelease();
       const { cosigner } = await runner.run({ chainId, safe: address, guard, release: template }, { op: 'address' } as any);
@@ -539,25 +559,39 @@ export function createCosignerServer(deps: AppDeps): Server {
         if (archived.rows[0]) policy = archived.rows[0].policy;
       }
       const pHash = policyHash(policy);
+      const client = await db.connect();
+      let enrolled: SafeRow;
+      try {
+        await client.query('begin');
+        await client.query("select pg_advisory_xact_lock(hashtext('cosigner enrollment'))");
+        await checkCapacity(client);
+        const { rows } = await client.query<SafeRow>(
+          `insert into safes (chain_id, address, label, policy, policy_hash, cosigner, info, owners, created_by, guard, template_sha)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           on conflict (chain_id, address) do update set info = coalesce(excluded.info, safes.info), owners = excluded.owners returning *`,
+          [
+            chainId,
+            address,
+            typeof b.label === 'string' && b.label.trim() ? b.label.trim().slice(0, 80) : null,
+            policy,
+            pHash,
+            cosigner,
+            info,
+            state.owners,
+            creator,
+            guard,
+            template,
+          ],
+        );
+        enrolled = rows[0]!;
+        await client.query('commit');
+      } catch (error) {
+        await client.query('rollback');
+        throw error;
+      } finally {
+        client.release();
+      }
       await archivePolicyVersion(chainId, address, pHash, policy, [onchainHash]);
-      const { rows } = await db.query<SafeRow>(
-        `insert into safes (chain_id, address, label, policy, policy_hash, cosigner, info, owners, created_by, guard, template_sha)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         on conflict (chain_id, address) do update set info = coalesce(excluded.info, safes.info), owners = excluded.owners returning *`,
-        [
-          chainId,
-          address,
-          typeof b.label === 'string' && b.label.trim() ? b.label.trim().slice(0, 80) : null,
-          policy,
-          pHash,
-          cosigner,
-          info,
-          state.owners,
-          who.kind === 'owner' ? who.address : null,
-          guard,
-          template,
-        ],
-      );
       if (who.kind === 'owner') {
         track(origin, `wallet:${who.address}`, 'safe_enrolled', {
           chain: chain(chainId).name,
@@ -565,8 +599,8 @@ export function createCosignerServer(deps: AppDeps): Server {
           owners: state.owners.length,
         });
       }
-      await worker.pollSafe(rows[0]!);
-      return present((await db.query<SafeRow>('select * from safes where id = $1', [rows[0]!.id])).rows[0]!);
+      await worker.pollSafe(enrolled);
+      return present((await db.query<SafeRow>('select * from safes where id = $1', [enrolled.id])).rows[0]!);
     }
 
     const m = path.match(/^\/api\/safes\/(\d+)(?:\/([a-z-]+)(?:\/([a-z-]+))?)?$/);
@@ -721,7 +755,14 @@ export function createCosignerServer(deps: AppDeps): Server {
       const label = typeof b.label === 'string' && b.label.trim() ? b.label.trim().slice(0, 80) : null;
       const hook = b.webhookUrl ? b.webhookUrl : null;
       if (hook !== null && !validWebhook(hook)) throw new HttpError(400, 'alerts need a Slack or Discord webhook URL');
-      await db.query('update safes set label = $2, webhook_url = $3 where id = $1', [safe.id, label, hook]);
+      await db.query(
+        `with changed as (
+           update safes set label = $2, webhook_url = $3 where id = $1 returning id
+         )
+         update transactions set alert_due_at = null, alert_failed = false
+         where safe_id in (select id from changed) and $3::text is null and alert_due_at is not null`,
+        [safe.id, label, hook],
+      );
       return { ok: true };
     }
 

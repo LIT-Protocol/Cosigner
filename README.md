@@ -128,8 +128,8 @@ web/              the dashboard (/app) and the public pages: home, exposure repo
   in the `leads` table and, if `LEADS_WEBHOOK_URL` is set, posted to that Slack or Discord channel.
 - `/scan?safe=0x…` is the exposure report for any Safe on the three chains. It reads the Safe's
   setup and balances from the chain and its last 100 transactions from the Safe Transaction
-  Service (`src/server/scan.ts`). Reports are cached for an hour, limited per caller, and capped at
-  `SCAN_DAILY_LIMIT` fresh reports a day so they cannot use up the Safe API quota.
+  Service (`src/server/scan.ts`). Complete reports are cached for an hour. Partial reports list
+  unavailable checks and are fetched again on retry. Both count toward `SCAN_DAILY_LIMIT`.
 - Operators can list both with the admin token: `GET /api/admin/leads` and `GET /api/admin/scans`.
 
 ## Analytics
@@ -208,6 +208,19 @@ service's health check path in Railway's settings.
 
 Watch polls every five minutes by default. Owners can also use **Check now**. Enforcement is open
 for any Safe on a chain with a configured guard.
+
+At five-minute polling, each enrolled Safe uses about 8,640 queue requests per 30 days.
+`MAX_SAFES_TOTAL` defaults to four across all chains, leaving room on the 50,000-request
+plan for scans, history and manual checks. Set it to zero to pause new enrollments.
+Existing Safes keep polling and their owners can still access them at capacity.
+`GET /api/admin/quota` shows enrollment counts and the latest Safe API quota headers
+(`resetsAt` is in Unix milliseconds). The server logs warnings at 80%, 95% and 100% usage
+and sends them to `OPS_WEBHOOK_URL`, falling back to `LEADS_WEBHOOK_URL`. Once the provider
+reports zero remaining requests, the server waits for the quota reset.
+
+Verdict alerts are queued in Postgres alongside the latest decision. A failed webhook shows
+a warning in Activity and retries on a subsequent poll after at least one minute. Replacing
+the webhook redirects retries. Removing it clears pending alerts.
 
 Set `WATCH_MONITOR_SAFE` to one enrolled test Safe (`chainId:0xAddress`). After a successful
 queue poll, the worker evaluates a zero-value simulated transaction in Lit at most once every
